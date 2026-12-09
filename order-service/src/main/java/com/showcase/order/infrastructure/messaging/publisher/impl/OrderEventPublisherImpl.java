@@ -4,6 +4,8 @@ import com.showcase.common.infrastructure.messaging.outbox.OutboxEventWriter;
 import com.showcase.events.EventTypes;
 import com.showcase.order.domain.event.OrderCancelledEvent;
 import com.showcase.order.domain.event.OrderCreatedEvent;
+import com.showcase.order.domain.event.OrderPaymentRequestedEvent;
+import com.showcase.order.domain.event.OrderRejectedEvent;
 import com.showcase.order.domain.messaging.OrderEventPublisher;
 import com.showcase.order.infrastructure.messaging.mapper.OrderMessageMapper;
 import lombok.RequiredArgsConstructor;
@@ -32,6 +34,18 @@ public class OrderEventPublisherImpl implements OrderEventPublisher {
     @Override
     public void publish(OrderCancelledEvent event) {
         outbox.append(AGGREGATE_TYPE, event.orderId(), EventTypes.ORDER_CANCELLED, mapper.toMessage(event),
+                event.occurredAt());
+    }
+
+    @Override
+    public void publish(OrderPaymentRequestedEvent event) {
+        outbox.append(AGGREGATE_TYPE, event.orderId(), EventTypes.ORDER_PAYMENT_REQUESTED, mapper.toMessage(event),
+                event.occurredAt());
+    }
+
+    @Override
+    public void publish(OrderRejectedEvent event) {
+        outbox.append(AGGREGATE_TYPE, event.orderId(), EventTypes.ORDER_REJECTED, mapper.toMessage(event),
                 event.occurredAt());
     }
 }

@@ -12,6 +12,9 @@ public interface StockService {
     /** Reserves all the lines or none, and publishes the result (reserved or failed). */
     void reserve(UUID eventId, Long orderId, List<StockLine> lines);
 
-    /** Returns the units of a cancelled order to the stock (compensation). */
-    void release(UUID eventId, Long orderId, List<StockLine> lines);
+    /**
+     * Returns the units of an order whose stock was reserved: it was cancelled ({@code order.cancelled}) or its
+     * payment failed ({@code order.rejected}). {@code eventType} is the event that asks for it.
+     */
+    void release(UUID eventId, String eventType, Long orderId, List<StockLine> lines);
 }

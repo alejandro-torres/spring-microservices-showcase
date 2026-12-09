@@ -32,13 +32,13 @@ class StockEventsListenerTest {
     class Messages {
 
         @Test
-        @DisplayName("stock.reserved confirms the order with the envelope's eventId")
-        void onStockReserved_shouldConfirm() {
+        @DisplayName("stock.reserved moves the order on to its payment with the envelope's eventId")
+        void onStockReserved_shouldRequestPayment() {
             // when
             listener.onStockReserved(envelope("stock.reserved", new StockReservedMessageDTO(7L)));
 
             // then
-            verify(sagaService).confirm(EVENT_ID, 7L);
+            verify(sagaService).stockReserved(EVENT_ID, 7L);
         }
 
         @Test
@@ -49,7 +49,7 @@ class StockEventsListenerTest {
                     new StockReservationFailedMessageDTO(7L, "INSUFFICIENT_STOCK", 10L)));
 
             // then
-            verify(sagaService).reject(EVENT_ID, 7L, "INSUFFICIENT_STOCK");
+            verify(sagaService).stockReservationFailed(EVENT_ID, 7L, "INSUFFICIENT_STOCK");
         }
     }
 

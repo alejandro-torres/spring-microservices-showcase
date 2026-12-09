@@ -23,6 +23,7 @@
         <module>product-service</module>
         <module>customer-service</module>
         <module>order-service</module>
+        <module>payment-service</module>
         <module>discovery-service</module>
         <module>api-gateway</module>
         <module>coverage-report</module>

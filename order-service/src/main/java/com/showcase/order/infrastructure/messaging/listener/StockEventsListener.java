@@ -23,13 +23,13 @@ public class StockEventsListener {
     @RabbitListener(queues = "${showcase.messaging.consumers.stock-reserved.queue}",
             errorHandler = LoggingRabbitListenerErrorHandler.BEAN_NAME)
     public void onStockReserved(EventEnvelopeDTO<StockReservedMessageDTO> envelope) {
-        sagaService.confirm(envelope.eventId(), envelope.payload().orderId());
+        sagaService.stockReserved(envelope.eventId(), envelope.payload().orderId());
     }
 
     @RabbitListener(queues = "${showcase.messaging.consumers.stock-reservation-failed.queue}",
             errorHandler = LoggingRabbitListenerErrorHandler.BEAN_NAME)
     public void onStockReservationFailed(EventEnvelopeDTO<StockReservationFailedMessageDTO> envelope) {
         StockReservationFailedMessageDTO payload = envelope.payload();
-        sagaService.reject(envelope.eventId(), payload.orderId(), payload.reason());
+        sagaService.stockReservationFailed(envelope.eventId(), payload.orderId(), payload.reason());
     }
 }

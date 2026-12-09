@@ -140,6 +140,15 @@ spring:
                   args:
                     name: order-service
                     fallbackUri: forward:/fallback/order-service
+            - id: payment-service
+              uri: lb://payment-service
+              predicates:
+                - Path=/api/v1/payments/**
+              filters:
+                - name: CircuitBreaker
+                  args:
+                    name: payment-service
+                    fallbackUri: forward:/fallback/payment-service
             # DLQs exist in several services with the same path: the gateway tells them apart by a prefix.
             # /api/v1/admin/order-service/dead-letters/** → order-service /api/v1/admin/dead-letters/**
             - id: dead-letters-order
@@ -148,6 +157,12 @@ spring:
                 - Path=/api/v1/admin/order-service/dead-letters/**
               filters:
                 - RewritePath=/api/v1/admin/order-service/(?<rest>.*), /api/v1/admin/$\{rest}
+            - id: dead-letters-payment
+              uri: lb://payment-service
+              predicates:
+                - Path=/api/v1/admin/payment-service/dead-letters/**
+              filters:
+                - RewritePath=/api/v1/admin/payment-service/(?<rest>.*), /api/v1/admin/$\{rest}
             - id: dead-letters-product
               uri: lb://product-service
               predicates:
@@ -185,6 +200,12 @@ spring:
                 - Path=/order-service/v3/api-docs
               filters:
                 - RewritePath=/order-service/v3/api-docs, /v3/api-docs
+            - id: docs-payment-service
+              uri: lb://payment-service
+              predicates:
+                - Path=/payment-service/v3/api-docs
+              filters:
+                - RewritePath=/payment-service/v3/api-docs, /v3/api-docs
   lifecycle:
     timeout-per-shutdown-phase: 30s
 
@@ -212,6 +233,8 @@ springdoc:
         url: /customer-service/v3/api-docs
       - name: order-service
         url: /order-service/v3/api-docs
+      - name: payment-service
+        url: /payment-service/v3/api-docs
 
 # Circuit breaker per route: with half of the last 20 calls failed it opens for 10 s and responds 503
 # instantly. A call taking more than 5 s counts as a failure.

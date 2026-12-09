@@ -1,0 +1,11 @@
+# Production profile: JSON logs (ECS) with the traceId and spanId on each line, ready for Loki, and
+# 10 % of the traces.
+logging:
+  structured:
+    format:
+      console: ecs
+
+management:
+  tracing:
+    sampling:
+      probability: 0.1

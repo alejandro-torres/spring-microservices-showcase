@@ -2,8 +2,10 @@ package com.showcase.product.infrastructure.messaging.listener;
 
 import com.showcase.common.infrastructure.messaging.error.LoggingRabbitListenerErrorHandler;
 import com.showcase.events.EventEnvelopeDTO;
+import com.showcase.events.EventTypes;
 import com.showcase.events.order.OrderCancelledMessageDTO;
 import com.showcase.events.order.OrderCreatedMessageDTO;
+import com.showcase.events.order.OrderRejectedMessageDTO;
 import com.showcase.product.application.service.StockService;
 import com.showcase.product.infrastructure.messaging.mapper.StockMessageMapper;
 import lombok.RequiredArgsConstructor;
@@ -33,6 +35,16 @@ public class OrderEventsListener {
             errorHandler = LoggingRabbitListenerErrorHandler.BEAN_NAME)
     public void onOrderCancelled(EventEnvelopeDTO<OrderCancelledMessageDTO> envelope) {
         OrderCancelledMessageDTO payload = envelope.payload();
-        stockService.release(envelope.eventId(), payload.orderId(), mapper.toStockLines(payload.lines()));
+        stockService.release(envelope.eventId(), EventTypes.ORDER_CANCELLED, payload.orderId(),
+                mapper.toStockLines(payload.lines()));
+    }
+
+    /** The order's payment failed: its reserved stock is returned, as for a cancellation. */
+    @RabbitListener(queues = "${showcase.messaging.consumers.order-rejected.queue}",
+            errorHandler = LoggingRabbitListenerErrorHandler.BEAN_NAME)
+    public void onOrderRejected(EventEnvelopeDTO<OrderRejectedMessageDTO> envelope) {
+        OrderRejectedMessageDTO payload = envelope.payload();
+        stockService.release(envelope.eventId(), EventTypes.ORDER_REJECTED, payload.orderId(),
+                mapper.toStockLines(payload.lines()));
     }
 }

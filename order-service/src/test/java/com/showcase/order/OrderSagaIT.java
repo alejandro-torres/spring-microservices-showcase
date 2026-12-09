@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.showcase.events.EventEnvelopeDTO;
+import com.showcase.events.payment.PaymentCompletedMessageDTO;
+import com.showcase.events.payment.PaymentFailedMessageDTO;
 import com.showcase.events.product.StockReservationFailedMessageDTO;
 import com.showcase.events.product.StockReservedMessageDTO;
 import com.showcase.order.application.service.OrderService;
@@ -38,8 +40,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * The saga through real RabbitMQ: the outbox publishes {@code order.created} and {@code order.cancelled}, and this
- * test plays product-service, sending the responses to the {@code product.events} exchange.
+ * The saga through real RabbitMQ: the outbox publishes the order's events, and this test plays product-service and
+ * payment-service, sending their answers to the {@code product.events} and {@code payment.events} exchanges.
  */
 @SpringBootTest(properties = {
         "showcase.messaging.outbox.initial-delay=0s",
@@ -87,8 +89,8 @@ class OrderSagaIT {
     class Creation {
 
         @Test
-        @DisplayName("publishes order.created with the lines and confirms it on receiving stock.reserved")
-        void createdOrder_whenStockReserved_shouldBeConfirmed() {
+        @DisplayName("publishes order.created with the lines and, with the stock reserved, requests its payment")
+        void createdOrder_whenStockReserved_shouldRequestPayment() {
             // given
             Order order = createPendingOrder();
 
@@ -105,7 +107,11 @@ class OrderSagaIT {
             sendFromProductService("stock.reserved", UUID.randomUUID(), new StockReservedMessageDTO(order.getId()));
 
             // then
-            awaitStatus(order.getId(), OrderStatus.CONFIRMED);
+            awaitStatus(order.getId(), OrderStatus.AWAITING_PAYMENT);
+            JsonNode requested = nextOrderEvent("order.payment-requested", order.getId());
+            assertThat(requested.at("/payload/customerId").asLong()).isEqualTo(3L);
+            assertThat(requested.at("/payload/amount").decimalValue()).isEqualByComparingTo("30.00");
+            assertThat(requested.at("/payload/currency").asString()).isEqualTo("EUR");
         }
 
         @Test
@@ -125,6 +131,43 @@ class OrderSagaIT {
     }
 
     @Nested
+    @DisplayName("payment")
+    class PaymentAnswers {
+
+        @Test
+        @DisplayName("payment.completed confirms the order")
+        void awaitingPayment_whenPaid_shouldBeConfirmed() {
+            // given
+            Order order = createAwaitingPaymentOrder();
+
+            // when
+            send("payment.events", "payment.completed", UUID.randomUUID(),
+                    new PaymentCompletedMessageDTO(order.getId(), 1L), "payment-service");
+
+            // then
+            awaitStatus(order.getId(), OrderStatus.CONFIRMED);
+        }
+
+        @Test
+        @DisplayName("payment.failed rejects the order and publishes order.rejected to return the stock")
+        void awaitingPayment_whenPaymentFails_shouldBeRejected() {
+            // given
+            Order order = createAwaitingPaymentOrder();
+
+            // when
+            send("payment.events", "payment.failed", UUID.randomUUID(),
+                    new PaymentFailedMessageDTO(order.getId(), 1L, "PAYMENT_FAILED", "card_declined"),
+                    "payment-service");
+
+            // then
+            awaitStatus(order.getId(), OrderStatus.REJECTED);
+            JsonNode rejected = nextOrderEvent("order.rejected", order.getId());
+            assertThat(rejected.at("/payload/reason").asString()).isEqualTo("PAYMENT_FAILED");
+            assertThat(rejected.at("/payload/lines/0/productId").asLong()).isEqualTo(10L);
+        }
+    }
+
+    @Nested
     @DisplayName("reliability")
     class Reliability {
 
@@ -135,12 +178,12 @@ class OrderSagaIT {
             Order order = createPendingOrder();
             UUID eventId = UUID.randomUUID();
             sendFromProductService("stock.reserved", eventId, new StockReservedMessageDTO(order.getId()));
-            awaitStatus(order.getId(), OrderStatus.CONFIRMED);
+            awaitStatus(order.getId(), OrderStatus.AWAITING_PAYMENT);
 
             // when: RabbitMQ delivers "at least once", so the same event can arrive again
             sendFromProductService("stock.reserved", eventId, new StockReservedMessageDTO(order.getId()));
 
-            // then: it neither fails nor goes to the DLQ (confirming a CONFIRMED order again would fail)
+            // then: it neither fails nor goes to the DLQ (moving an AWAITING_PAYMENT order on again would fail)
             assertThat(rabbitTemplate.receive(STOCK_RESERVED_DLQ, 2_000)).isNull();
             assertThat(jdbcClient.sql("SELECT count(*) FROM processed_event WHERE event_id = :id")
                     .param("id", eventId).query(Long.class).single()).isEqualTo(1);
@@ -179,13 +222,10 @@ class OrderSagaIT {
     class Cancellation {
 
         @Test
-        @DisplayName("cancelling a confirmed order publishes order.cancelled to return the stock")
-        void cancelConfirmedOrder_shouldPublishOrderCancelled() {
+        @DisplayName("cancelling an order awaiting payment publishes order.cancelled to return the stock")
+        void cancelAwaitingPaymentOrder_shouldPublishOrderCancelled() {
             // given
-            Order order = createPendingOrder();
-            nextOrderEvent("order.created", order.getId());
-            sendFromProductService("stock.reserved", UUID.randomUUID(), new StockReservedMessageDTO(order.getId()));
-            awaitStatus(order.getId(), OrderStatus.CONFIRMED);
+            Order order = createAwaitingPaymentOrder();
 
             // when
             orderService.cancel(order.getId());
@@ -201,14 +241,26 @@ class OrderSagaIT {
         return orderWriter.create(Order.create(3L, ADDRESS, List.of(item(10, "5", 2), item(11, "20", 1))));
     }
 
+    /** An order with its stock reserved, waiting for payment-service. */
+    private Order createAwaitingPaymentOrder() {
+        Order order = createPendingOrder();
+        sendFromProductService("stock.reserved", UUID.randomUUID(), new StockReservedMessageDTO(order.getId()));
+        awaitStatus(order.getId(), OrderStatus.AWAITING_PAYMENT);
+        return order;
+    }
+
     private void sendFromProductService(String routingKey, UUID eventId, Object payload) {
-        var envelope = new EventEnvelopeDTO<>(eventId, routingKey, 1, Instant.now(), "product-service", payload);
+        send("product.events", routingKey, eventId, payload, "product-service");
+    }
+
+    private void send(String exchange, String routingKey, UUID eventId, Object payload, String source) {
+        var envelope = new EventEnvelopeDTO<>(eventId, routingKey, 1, Instant.now(), source, payload);
         Message message = MessageBuilder.withBody(jsonMapper.writeValueAsBytes(envelope))
                 .setContentType(MessageProperties.CONTENT_TYPE_JSON)
                 .setMessageId(eventId.toString())
                 .setType(routingKey)
                 .build();
-        rabbitTemplate.send("product.events", routingKey, message);
+        rabbitTemplate.send(exchange, routingKey, message);
     }
 
     /** Next event of the given type that order-service publishes for that order (discards the others). */

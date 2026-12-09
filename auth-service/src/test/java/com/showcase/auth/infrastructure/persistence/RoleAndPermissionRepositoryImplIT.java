@@ -37,11 +37,13 @@ class RoleAndPermissionRepositoryImplIT extends AbstractPersistenceIT {
     class Permissions {
 
         @Test
-        @DisplayName("the migration creates the 12 base permissions and they can be filtered by prefix")
+        @DisplayName("the migrations create the 14 base permissions and they can be filtered by prefix")
         void baseData_shouldContainPermissions() {
             assertThat(permissionRepository.findAll(List.of(), new PageQuery(0, 100, "id", SortDirection.ASC), false)
-                    .totalElements()).isEqualTo(12);
+                    .totalElements()).isEqualTo(14);
             assertThat(permissions("user:")).extracting(Permission::getName).containsExactly("user:read", "user:write");
+            assertThat(permissions("payment:")).extracting(Permission::getName)
+                    .containsExactly("payment:read", "payment:write");
         }
 
         @Test

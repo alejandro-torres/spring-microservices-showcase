@@ -7,6 +7,7 @@ import com.showcase.events.EventEnvelopeDTO;
 import com.showcase.events.order.OrderCancelledMessageDTO;
 import com.showcase.events.order.OrderCreatedMessageDTO;
 import com.showcase.events.order.OrderLineMessageDTO;
+import com.showcase.events.order.OrderRejectedMessageDTO;
 import com.showcase.product.application.service.CategoryService;
 import com.showcase.product.application.service.ProductService;
 import java.math.BigDecimal;
@@ -36,7 +37,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * product-service's side of the saga through real RabbitMQ: this test plays order-service, sending
- * {@code order.created} and {@code order.cancelled}, and listens for the responses on {@code product.events}.
+ * {@code order.created}, {@code order.cancelled} and {@code order.rejected}, and listens for the responses on
+ * {@code product.events}.
  */
 @SpringBootTest(properties = {
         "showcase.messaging.outbox.initial-delay=0s",
@@ -161,6 +163,32 @@ class StockSagaIT {
             JsonNode reply = nextReply(orderId);
             assertThat(reply.get("eventType").asString()).isEqualTo("stock.released");
             assertThat(productService.findById(mouseId).getStock()).isEqualTo(5);
+        }
+    }
+
+    @Nested
+    @DisplayName("order.rejected")
+    class OrderRejected {
+
+        @Test
+        @DisplayName("returns the stock of an order whose payment failed and responds stock.released")
+        void orderRejected_shouldReleaseStock() {
+            // given
+            long orderId = ORDER_IDS.incrementAndGet();
+            var lines = List.of(new OrderLineMessageDTO(mouseId, 2));
+            int before = productService.findById(mouseId).getStock();
+            sendFromOrderService("order.created", UUID.randomUUID(), new OrderCreatedMessageDTO(orderId, 3L, lines));
+            nextReply(orderId);
+            assertThat(productService.findById(mouseId).getStock()).isEqualTo(before - 2);
+
+            // when
+            sendFromOrderService("order.rejected", UUID.randomUUID(),
+                    new OrderRejectedMessageDTO(orderId, "PAYMENT_FAILED", lines));
+
+            // then
+            JsonNode reply = nextReply(orderId);
+            assertThat(reply.get("eventType").asString()).isEqualTo("stock.released");
+            assertThat(productService.findById(mouseId).getStock()).isEqualTo(before);
         }
     }
 

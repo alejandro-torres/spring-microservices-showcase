@@ -7,10 +7,15 @@ import com.showcase.common.infrastructure.messaging.outbox.OutboxEventWriter;
 import com.showcase.events.order.OrderCancelledMessageDTO;
 import com.showcase.events.order.OrderCreatedMessageDTO;
 import com.showcase.events.order.OrderLineMessageDTO;
+import com.showcase.events.order.OrderPaymentRequestedMessageDTO;
+import com.showcase.events.order.OrderRejectedMessageDTO;
 import com.showcase.order.domain.event.OrderCancelledEvent;
 import com.showcase.order.domain.event.OrderCreatedEvent;
 import com.showcase.order.domain.event.OrderEventLine;
+import com.showcase.order.domain.event.OrderPaymentRequestedEvent;
+import com.showcase.order.domain.event.OrderRejectedEvent;
 import com.showcase.order.infrastructure.messaging.mapper.OrderMessageMapperImpl;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,6 +66,28 @@ class OrderEventPublisherImplTest {
             // then
             verify(outbox).append(eq("Order"), eq(7L), eq("order.cancelled"),
                     eq(new OrderCancelledMessageDTO(7L, List.of(new OrderLineMessageDTO(10L, 2)))), eq(NOW));
+        }
+
+        @Test
+        @DisplayName("saves order.payment-requested in the outbox with the amount and currency")
+        void publish_paymentRequested_shouldAppendToOutbox() {
+            // when
+            publisher.publish(new OrderPaymentRequestedEvent(7L, 3L, new BigDecimal("30.00"), "EUR", NOW));
+
+            // then
+            verify(outbox).append(eq("Order"), eq(7L), eq("order.payment-requested"),
+                    eq(new OrderPaymentRequestedMessageDTO(7L, 3L, new BigDecimal("30.00"), "EUR")), eq(NOW));
+        }
+
+        @Test
+        @DisplayName("saves order.rejected in the outbox with the reason and the lines to return")
+        void publish_orderRejected_shouldAppendToOutbox() {
+            // when
+            publisher.publish(new OrderRejectedEvent(7L, "PAYMENT_FAILED", LINES, NOW));
+
+            // then
+            verify(outbox).append(eq("Order"), eq(7L), eq("order.rejected"), eq(new OrderRejectedMessageDTO(7L,
+                    "PAYMENT_FAILED", List.of(new OrderLineMessageDTO(10L, 2)))), eq(NOW));
         }
     }
 }

@@ -31,9 +31,14 @@ create_user product-service "$PRODUCT_RABBITMQ_PASSWORD" \
   '^(order[.]events|product-service[.].*)$'
 
 create_user order-service "$ORDER_RABBITMQ_PASSWORD" \
-  '^(order[.]events|product[.]events|order-service[.].*)$' \
+  '^(order[.]events|product[.]events|payment[.]events|order-service[.].*)$' \
   '^(order[.]events|order-service[.].*|amq[.]default)$' \
-  '^(product[.]events|order-service[.].*)$'
+  '^(product[.]events|payment[.]events|order-service[.].*)$'
+
+create_user payment-service "$PAYMENT_RABBITMQ_PASSWORD" \
+  '^(payment[.]events|order[.]events|payment-service[.].*)$' \
+  '^(payment[.]events|payment-service[.].*|amq[.]default)$' \
+  '^(order[.]events|payment-service[.].*)$'
 
 create_user customer-service "$CUSTOMER_RABBITMQ_PASSWORD" \
   '^(auth[.]events|customer-service[.].*)$' \
