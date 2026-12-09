@@ -94,6 +94,10 @@ showcase:
         queue: product-service.order-cancelled
         exchange: order.events
         routing-key: order.cancelled
+      order-rejected:
+        queue: product-service.order-rejected
+        exchange: order.events
+        routing-key: order.rejected
 
 eureka:
   client:

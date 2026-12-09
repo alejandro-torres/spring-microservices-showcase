@@ -235,7 +235,7 @@ class StockServiceImplTest {
             given(productRepository.findByIdIncludingInactive(11L)).willReturn(Optional.of(keyboard));
 
             // when
-            stockService.release(EVENT_ID, 7L, LINES);
+            stockService.release(EVENT_ID, "order.cancelled", 7L, LINES);
 
             // then
             assertThat(mouse.getStock()).isEqualTo(7);
@@ -253,7 +253,7 @@ class StockServiceImplTest {
             given(productRepository.findByIdIncludingInactive(11L)).willReturn(Optional.of(keyboard));
 
             // when
-            stockService.release(EVENT_ID, 7L, LINES);
+            stockService.release(EVENT_ID, "order.cancelled", 7L, LINES);
 
             // then
             verify(productRepository).save(keyboard);
@@ -268,7 +268,7 @@ class StockServiceImplTest {
             given(processedEvents.registerIfAbsent(EVENT_ID, "order.cancelled")).willReturn(false);
 
             // when
-            stockService.release(EVENT_ID, 7L, LINES);
+            stockService.release(EVENT_ID, "order.cancelled", 7L, LINES);
 
             // then
             verifyNoInteractions(productRepository, eventPublisher);

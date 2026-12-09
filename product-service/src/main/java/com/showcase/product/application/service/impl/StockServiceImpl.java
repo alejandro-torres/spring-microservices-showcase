@@ -85,9 +85,9 @@ public class StockServiceImpl implements StockService {
     /** Compensation: returns the units even if the product was deleted after the purchase. */
     @Override
     @Observed(name = "stock.release", contextualName = "return stock")
-    public void release(UUID eventId, Long orderId, List<StockLine> lines) {
+    public void release(UUID eventId, String eventType, Long orderId, List<StockLine> lines) {
         lockManager.executeWithLocks(lockKeys(lines), () -> releaseTransaction.execute(status -> {
-            doRelease(eventId, orderId, lines);
+            doRelease(eventId, eventType, orderId, lines);
             return null;
         }));
     }
@@ -120,9 +120,9 @@ public class StockServiceImpl implements StockService {
         log.info("Stock reserved for order {} ({} lines)", orderId, reservations.size());
     }
 
-    private void doRelease(UUID eventId, Long orderId, List<StockLine> lines) {
-        if (!processedEvents.registerIfAbsent(eventId, EventTypes.ORDER_CANCELLED)) {
-            log.info("Event {} (order.cancelled) already processed; ignoring the duplicate", eventId);
+    private void doRelease(UUID eventId, String eventType, Long orderId, List<StockLine> lines) {
+        if (!processedEvents.registerIfAbsent(eventId, eventType)) {
+            log.info("Event {} ({}) already processed; ignoring the duplicate", eventId, eventType);
             return;
         }
         for (StockLine line : sortedByProduct(lines)) {
@@ -134,7 +134,7 @@ public class StockServiceImpl implements StockService {
         }
         eventPublisher.publish(new StockReleasedEvent(orderId, Instant.now(clock)));
         metrics.stockReleased();
-        log.info("Stock returned from cancelled order {}", orderId);
+        log.info("Stock returned from order {} ({})", orderId, eventType);
     }
 
     private void fail(Long orderId, ProductErrorCode reason, Long productId, Instant now) {
