@@ -56,11 +56,17 @@ public class OutboxPublisher {
     private final Clock clock;
     private final OutboxTracing tracing;
 
-    @Scheduled(fixedDelayString = "${showcase.messaging.outbox.fixed-delay:5s}",
+    /**
+     * Every 500 ms: each saga step waits for this run, so the interval adds up hop after hop (with 5 s, an order
+     * took about 10 s to be ready to pay). {@code lockAtLeastFor} is kept below the interval: ShedLock already
+     * holds the lock while the batch runs, and with the database's clock there is no skew between replicas to
+     * cover; a longer minimum would cap the runs, whatever the interval says.
+     */
+    @Scheduled(fixedDelayString = "${showcase.messaging.outbox.fixed-delay:500ms}",
             initialDelayString = "${showcase.messaging.outbox.initial-delay:5s}")
     @SchedulerLock(name = "outboxPublisher",
             lockAtMostFor = "${showcase.messaging.outbox.lock-at-most-for:PT30S}",
-            lockAtLeastFor = "${showcase.messaging.outbox.lock-at-least-for:PT1S}")
+            lockAtLeastFor = "${showcase.messaging.outbox.lock-at-least-for:PT0.1S}")
     public void publishPending() {
         if (!settings().enabled()) {
             return;

@@ -187,6 +187,10 @@ externalRabbitmq:
 zipkin:
   enabled: true
   image: openzipkin/zipkin:3
+  # In memory: its image fixes the heap at 160 MB but keeps up to 500,000 spans, which does not fit under load.
+  # The heap follows the memory limit and the spans are capped.
+  javaOpts: -XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError
+  maxSpans: 50000
   resources:
     requests: { cpu: 50m, memory: 256Mi }
     limits: { cpu: 500m, memory: 512Mi }

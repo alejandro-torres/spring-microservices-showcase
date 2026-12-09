@@ -238,6 +238,10 @@ springdoc:
 
 # Circuit breaker per route: with half of the last 20 calls failed it opens for 10 s and responds 503
 # instantly. A call taking more than 5 s counts as a failure.
+# Bulkhead per route: at most this many calls in flight to a service; the rest get 503 at once. It is the
+# gateway's own saturation, not a failure of the service, so it does not count for the circuit breaker
+# (otherwise a burst of clients would open it and cut a healthy service for 10 s). Without this setting
+# Resilience4j allows 25, which 50 concurrent clients already exceed.
 resilience4j:
   circuitbreaker:
     configs:
@@ -247,6 +251,13 @@ resilience4j:
         failure-rate-threshold: 50
         wait-duration-in-open-state: 10s
         permitted-number-of-calls-in-half-open-state: 3
+        ignore-exceptions:
+          - io.github.resilience4j.bulkhead.BulkheadFullException
+  bulkhead:
+    configs:
+      default:
+        max-concurrent-calls: ${GATEWAY_BULKHEAD_MAX_CONCURRENT_CALLS:200}
+        max-wait-duration: 0
   timelimiter:
     configs:
       default:
