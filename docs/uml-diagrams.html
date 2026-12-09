@@ -141,12 +141,14 @@ flowchart LR
     prod[product-service ×3]
     cust[customer-service]
     ord[order-service ×2]
+    pay[payment-service]
   end
   subgraph data[Data]
     adb[(auth_db)]
     pdb[(product_db)]
     cdb[(customer_db)]
     odb[(order_db)]
+    paydb[(payment_db)]
     redis[(Redis)]
   end
   mq{{RabbitMQ}}
@@ -161,6 +163,7 @@ flowchart LR
   gw --> prod
   gw --> cust
   gw --> ord
+  gw --> pay
   gw -. rate limit and revoked tokens .-> redis
   ord -- Feign --> prod
   ord -- Feign --> cust
@@ -168,13 +171,16 @@ flowchart LR
   prod --> pdb
   cust --> cdb
   ord --> odb
+  pay --> paydb
   prod -. distributed lock .-> redis
   auth -- events --> mq
   ord -- events --> mq
   prod -- events --> mq
+  pay -- events --> mq
   mq -- consume --> prod
   mq -- consume --> cust
   mq -- consume --> ord
+  mq -- consume --> pay
   business -. registration .-> eureka
   gw -. discovers .-> eureka
   business -. traces .-> zipkin
@@ -215,9 +221,10 @@ flowchart TB
       c1[customer-service]
       o1[order-service replica 1]
       o2[order-service replica 2]
+      pay1[payment-service]
     end
     subgraph infra[Infrastructure]
-      pg[(PostgreSQL&lt;br/&gt;4 databases)]
+      pg[(PostgreSQL&lt;br/&gt;5 databases)]
       rd[(Redis)]
       rb{{RabbitMQ}}
     end
@@ -272,9 +279,10 @@ flowchart TB
         pr[product-service&lt;br/&gt;HPA 3-6 replicas]
         c1[customer-service]
         o1[order-service&lt;br/&gt;HPA 2-4 replicas]
+        pay[payment-service]
       end
       subgraph infra[StatefulSets]
-        pg[(PostgreSQL&lt;br/&gt;4 databases)]
+        pg[(PostgreSQL&lt;br/&gt;5 databases)]
         rd[(Redis)]
         rb{{RabbitMQ}}
       end
@@ -1014,6 +1022,7 @@ classDiagram
   class OrderStatus {
     &lt;&lt;enumeration&gt;&gt;
     PENDING
+    AWAITING_PAYMENT
     CONFIRMED
     REJECTED
     CANCELLED
@@ -1573,13 +1582,59 @@ sequenceDiagram
   PDB-->>MQ: product's OutboxPublisher publishes the response
   MQ->>SL: StockReservedMessageDTO or StockReservationFailedMessageDTO
   SL->>OS: onStockReserved or onStockReservationFailed
-  OS->>ODB: order.confirm() a CONFIRMED u order.reject(reason) a REJECTED
+  alt stock reserved
+    OS->>ODB: order → AWAITING_PAYMENT + outbox (order.payment-requested)
+  else no stock
+    OS->>ODB: order.reject(reason) → REJECTED
+  end
 </pre></div>
     <figcaption><strong>What to review</strong>
       <ul>
         <li>Choreography saga: there is no central orchestrator; each service reacts to the other's events.</li>
         <li>Order lock, transaction, commit, unlock: this way no replica reads the stock before the change commits.</li>
         <li>The Feign calls go before opening the transaction so as not to hold a database connection waiting on the network.</li>
+      </ul>
+    </figcaption>
+  </figure>
+
+  <figure class="sheet" id="d-payment">
+    <div class="sheet-head"><span class="kind">Sequence</span><h3>Order payment</h3></div>
+    <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor C as Client
+  participant MQ as RabbitMQ
+  participant PS as PaymentServiceImpl
+  participant GW as PaymentGateway (fake or Stripe)
+  participant PDB as payment_db
+  participant OS as order-service
+  participant PR as product-service
+  MQ->>PS: order.payment-requested (orderId, customerId, amount, currency)
+  Note over PS,PDB: transaction 1
+  PS->>PDB: INSERT processed_event + payments (PENDING)
+  PS->>GW: createIntent (outside any transaction)
+  Note over PS,PDB: transaction 2
+  PS->>PDB: UPDATE payments SET status = REQUIRES_PAYMENT_METHOD, provider_payment_id
+  C->>PS: POST /api/v1/payments/orders/7/confirm {paymentMethodId}
+  PS->>GW: confirm(pm_card_visa)
+  alt charged
+    PS->>PDB: SUCCEEDED + outbox (payment.completed)
+    PDB-->>MQ: payment.completed
+    MQ->>OS: order → CONFIRMED
+  else declined
+    PS->>PDB: FAILED (failure_code) + outbox (payment.failed)
+    PDB-->>MQ: payment.failed
+    MQ->>OS: order → REJECTED (PAYMENT_FAILED) + outbox (order.rejected)
+    OS-->>MQ: order.rejected
+    MQ->>PR: releases the stock
+  end
+  PS-->>C: 200 with the payment
+</pre></div>
+    <figcaption><strong>What to review</strong>
+      <ul>
+        <li>payment-service never calls order-service: the amount to charge travels in the event.</li>
+        <li>The call to the payment gateway goes between two short transactions, never inside one.</li>
+        <li>There is no frontend: the card is one of Stripe's test payment methods, as Stripe.js would send it.</li>
       </ul>
     </figcaption>
   </figure>
@@ -1596,10 +1651,11 @@ sequenceDiagram
   participant SS as StockServiceImpl (product)
   participant LK as Redis (lock)
   participant PDB as product_db
+  participant PY as payment-service
   C->>OS: PUT /api/v1/orders/7/cancel
   Note over OS,ODB: @Transactional
   OS->>ODB: findById(7)
-  alt the order is not CONFIRMED
+  alt the order is not AWAITING_PAYMENT or CONFIRMED
     OS-->>C: 422 ORDER_NOT_CANCELLABLE
   end
   OS->>OS: order.cancel()
@@ -1614,11 +1670,18 @@ sequenceDiagram
   SS->>PDB: UPDATE stock = stock + quantity
   SS->>PDB: INSERT processed_event + outbox (stock.released)
   SS->>LK: unlock
+  MQ->>PY: OrderCancelledMessageDTO
+  alt not charged yet
+    PY->>PY: cancels the payment at the gateway (CANCELLED)
+  else already charged
+    PY->>PY: refunds the charge (REFUNDED)
+  end
 </pre></div>
     <figcaption><strong>What to review</strong>
       <ul>
         <li>In a saga there is no global rollback: it is undone with an opposite action, the <em>compensation</em> (returning the stock).</li>
-        <li>Only <code>CONFIRMED</code> orders are cancelled; a <code>PENDING</code> one has the saga running and is rejected with 422.</li>
+        <li>Only <code>AWAITING_PAYMENT</code> and <code>CONFIRMED</code> orders are cancelled; a <code>PENDING</code> one has the saga running and is rejected with 422.</li>
+        <li>payment-service cancels a payment that was not charged and refunds one that was; if the charge succeeds after the cancellation, it is refunded at once.</li>
         <li>The status change and the event are saved together: both happen or neither.</li>
       </ul>
     </figcaption>
@@ -1726,9 +1789,12 @@ sequenceDiagram
 stateDiagram-v2
   direction LR
   [*] --> PENDING : POST /orders
-  PENDING --> CONFIRMED : StockReserved
+  PENDING --> AWAITING_PAYMENT : StockReserved
   PENDING --> REJECTED : StockReservationFailed
-  CONFIRMED --> CANCELLED : cancel order, releases the stock
+  AWAITING_PAYMENT --> CONFIRMED : PaymentCompleted
+  AWAITING_PAYMENT --> REJECTED : PaymentFailed, releases the stock
+  AWAITING_PAYMENT --> CANCELLED : cancel order, releases the stock and cancels the payment
+  CONFIRMED --> CANCELLED : cancel order, releases the stock and refunds the charge
   REJECTED --> [*]
   CANCELLED --> [*]
   CONFIRMED --> [*]
@@ -1745,6 +1811,35 @@ stateDiagram-v2
       </ul>
     </figcaption>
   </figure>
+
+  <figure class="sheet" id="d-payment-state">
+    <div class="sheet-head"><span class="kind">States</span><h3>Lifecycle of a payment</h3></div>
+    <div class="diagram"><pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  [*] --> PENDING : order.payment-requested
+  PENDING --> REQUIRES_PAYMENT_METHOD : intent created at the gateway
+  PENDING --> CANCELLED : order already cancelled
+  REQUIRES_PAYMENT_METHOD --> SUCCEEDED : confirm, card charged
+  REQUIRES_PAYMENT_METHOD --> FAILED : confirm, card declined
+  REQUIRES_PAYMENT_METHOD --> REQUIRES_ACTION : 3-D Secure
+  REQUIRES_PAYMENT_METHOD --> CANCELLED : order cancelled
+  REQUIRES_ACTION --> SUCCEEDED
+  REQUIRES_ACTION --> FAILED
+  SUCCEEDED --> REFUNDED : order cancelled
+  FAILED --> [*]
+  CANCELLED --> [*]
+  REFUNDED --> [*]
+  SUCCEEDED --> [*]
+</pre></div>
+    <figcaption><strong>What to review</strong>
+      <ul>
+        <li>The transitions are validated in <code>PaymentStatus</code>, like <code>OrderStatus</code>; a late answer that is no longer allowed is ignored with a warning.</li>
+        <li>A declined card is a 200 with the payment <code>FAILED</code>: the request was right, the charge was not.</li>
+      </ul>
+    </figcaption>
+  </figure>
+
 
   <figure class="sheet" id="d-account-state">
     <div class="sheet-head"><span class="kind">States</span><h3>Lifecycle of a user account</h3></div>
@@ -1948,6 +2043,40 @@ erDiagram
       <ul>
         <li><code>user_id</code> points to a user in auth_db, but is not an FK: it is only unique to guarantee one customer per user.</li>
         <li><code>created_by</code> is <code>system:customer-service</code> when the listener creates the customer.</li>
+      </ul>
+    </figcaption>
+  </figure>
+
+  <figure class="sheet" id="d-er-payment">
+    <div class="sheet-head"><span class="kind">Entity-relationship</span><h3>payment_db</h3></div>
+    <div class="diagram"><pre class="mermaid">
+erDiagram
+  PAYMENTS {
+    bigint id PK
+    bigint order_id UK
+    bigint customer_id
+    numeric amount
+    varchar currency
+    varchar status
+    varchar provider
+    varchar provider_payment_id UK
+    varchar failure_code
+    boolean order_cancelled
+    boolean active
+    bigint version
+    timestamptz created_at
+    timestamptz updated_at
+  }
+  CANCELLED_ORDERS {
+    bigint order_id PK
+    timestamptz cancelled_at
+  }
+</pre></div>
+    <figcaption><strong>What to review</strong>
+      <ul>
+        <li><code>order_id</code> is unique: two replicas processing the same request at once cannot create two payments.</li>
+        <li><code>cancelled_orders</code> remembers an order cancelled before its payment was requested, so that payment is created already <code>CANCELLED</code> and nobody can charge it.</li>
+        <li>Like the other databases, it also has <code>outbox_event</code>, <code>processed_event</code> and <code>shedlock</code>.</li>
       </ul>
     </figcaption>
   </figure>

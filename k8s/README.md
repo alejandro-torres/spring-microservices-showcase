@@ -53,7 +53,9 @@ and `kubectl -n showcase port-forward svc/api-gateway 8080:8080` (with Docker Co
 ## What is deployed (`showcase` namespace)
 
 - **Microservices**: one Deployment, Service, ConfigMap and Secret per service, with startup, liveness and readiness
-  probes on `/actuator/health`, and CPU and memory requests and limits.
+  probes on `/actuator/health`, and CPU and memory requests and limits. payment-service runs with the fake payment
+  gateway (`PAYMENT_PROVIDER=fake`): it only talks to its database and RabbitMQ (the saga) and receives the payment
+  confirmations through the gateway, so it needs no egress outside the cluster.
 - **Service discovery without Eureka**: the gateway (`lb://` routes) and order-service's Feign clients use
   [Spring Cloud Kubernetes](https://spring.io/projects/spring-cloud-kubernetes), which reads from the Kubernetes API the
   ready replicas of each Service; Spring Cloud LoadBalancer distributes the calls among them as before. Only those
