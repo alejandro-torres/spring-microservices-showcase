@@ -87,8 +87,13 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  # In memory: its image fixes the heap at 160 MB but keeps up to 500,000 spans, so under load (100 % sampling
+  # in dev) it died of OutOfMemoryError. A bigger heap and fewer spans keep it within bounds.
   zipkin:
     image: openzipkin/zipkin:3
+    environment:
+      JAVA_OPTS: -Xms256m -Xmx384m -XX:+ExitOnOutOfMemoryError
+      MEM_MAX_SPANS: 50000
     ports:
       - "9411:9411"
 
