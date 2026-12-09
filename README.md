@@ -320,7 +320,7 @@ All messages carry the same JSON envelope:
 
 | Problem | Solution |
 |---|---|
-| Saving the change and failing to publish the event (or vice versa) | **Outbox**: the event is stored in the `outbox_event` table in the same transaction as the change; a scheduled publisher sends it later |
+| Saving the change and failing to publish the event (or vice versa) | **Outbox**: the event is stored in the `outbox_event` table in the same transaction as the change; a scheduled publisher sends it within half a second (every 500 ms) |
 | Not knowing whether RabbitMQ received the message | **Publisher confirms and returns**: an event only becomes `SENT` when RabbitMQ confirms it and it had a destination queue. If RabbitMQ is down, the event waits in the table |
 | Duplicate messages (RabbitMQ delivers "at least once") | **Idempotent consumption**: each consumer stores the `eventId` in `processed_event` in the same transaction as its change and discards repeats |
 | Transient failures (database down, concurrency conflict) | **Retries**: 3 retries waiting 1 s, 2 s and 4 s; then, to the DLQ |
@@ -353,11 +353,12 @@ The whole API is used through `http://localhost:8080`. The gateway discovers eac
 | Authentication | Validates the JWT's signature and expiry with auth-service's JWKS and rejects revoked tokens (logout, password change, deactivated user) by checking the same Redis list as auth-service. Public: registration, login, OAuth2 endpoints, Swagger and health. The token is forwarded to the service, which applies its permissions |
 | Rate limiting | Token bucket in Redis (shared by all replicas): 20 requests per second with bursts of 40 per user (JWT `sub`) or per IP if there is no token; the login (`POST /login` and `/oauth2/token`), 5 per minute per IP. On exceeding it, **429** with `Retry-After` and the common error format |
 | Circuit breaker | One per service (Resilience4j): a call taking more than 5 s counts as a failure; with half of the last 20 failed it opens for 10 s and responds **503** instantly |
+| Bulkhead | At most 200 calls in flight per service (Resilience4j); the excess gets **503** at once instead of queueing. A full bulkhead does not count as a failure of the service, so it never opens the circuit breaker |
 | Errors | The gateway's 401, 403, 404, 429 and 503 in the same `ErrorResponseDTO` and the same languages as the services |
 | Trace | `X-Trace-Id` header on all responses: it is the `traceId` to search for in Zipkin (or in Tempo, on Kubernetes) |
 | CORS | Centralized in the gateway (`CORS_ALLOWED_ORIGINS`) |
 
-The limits are adjusted with environment variables (`RATE_LIMIT_REPLENISH_RATE`, `RATE_LIMIT_BURST_CAPACITY`, `LOGIN_RATE_LIMIT_*`, `GATEWAY_TIMEOUT`).
+The limits are adjusted with environment variables (`RATE_LIMIT_REPLENISH_RATE`, `RATE_LIMIT_BURST_CAPACITY`, `LOGIN_RATE_LIMIT_*`, `GATEWAY_TIMEOUT`, `GATEWAY_BULKHEAD_MAX_CONCURRENT_CALLS`).
 
 ## Horizontal scaling
 
@@ -369,7 +370,7 @@ With `docker compose up`, 3 replicas of product-service and 2 of order-service s
 | `X-Instance-Id` | Each response states which replica served it (the same id shown in Eureka) |
 | Graceful shutdown | A replica shutting down finishes in-flight requests and messages (up to 30 s) and the gateway retries `GET`s on another replica: no request is lost |
 | RabbitMQ queues | All replicas listen to the same queue (*competing consumers*): each message is processed by only one, with `prefetch` 10 and 1 to 4 consumers per replica |
-| Scheduled tasks | ShedLock (`shedlock` table in each database): each task is run by a single replica at a time. Tasks: outbox publisher (every 5 s), `processed_event` cleanup (overnight), automatic account unlock (every minute) and deletion of expired OAuth2 authorizations (overnight) |
+| Scheduled tasks | ShedLock (`shedlock` table in each database): each task is run by a single replica at a time. Tasks: outbox publisher (every 500 ms), `processed_event` cleanup (overnight), automatic account unlock (every minute) and deletion of expired OAuth2 authorizations (overnight) |
 | Stock reservation | Distributed per-product lock in Redis (Redisson, `lock:product:{id}`), taken before opening the transaction and released after the commit; with several products, all the locks in the same order to avoid deadlocks. If not acquired within 3 s, `RESOURCE_BUSY` (423) and the message is retried. `@Version` remains as a second safety net |
 
 On Docker Compose, auth-service stays at one replica: it generates its JWT signing key at startup. To scale it, give all replicas the same key with `JWT_PRIVATE_KEY` and `JWT_PUBLIC_KEY` (PEM). On Kubernetes, `k8s/deploy.sh` generates that key once and stores it in a Secret, so auth-service can scale and tokens survive restarts.
@@ -406,6 +407,8 @@ On Kubernetes, Tempo replaces Zipkin: it receives the same traces and they are v
 All services, including the gateway and auth-service, send their traces to Zipkin (Micrometer Tracing with Brave). A single trace follows the request through the gateway, the Feign calls, each SQL query (without parameter values) and the use cases marked with `@Observed`. It also follows RabbitMQ messages: the outbox stores the request's `traceparent` and the send continues that trace, so an order can be seen end to end: gateway → order-service → RabbitMQ → product-service → RabbitMQ → order-service.
 
 Each log line carries `[traceId-spanId]`, and the `traceId` is the same one returned by the `X-Trace-Id` header and the `traceId` field of errors. To look up a request: http://localhost:9411 → *Search by trace ID*.
+
+Zipkin keeps the traces in memory only: the newest 50,000 spans (`MEM_MAX_SPANS`) in a 384 MB heap, so they are lost when the container restarts. Without that cap the image's default (500,000 spans in a 160 MB heap) runs out of memory under load.
 
 ## Observability: Prometheus, Loki and Grafana
 
