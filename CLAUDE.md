@@ -4,7 +4,8 @@ Guide for working in this repository. The full specification is in [docs/microse
 
 ## Project
 - Java 21, Spring Boot 4.1 (Spring Framework 7, Jackson 3), Spring Cloud 2025.1, multi-module Maven with a parent POM and Maven Wrapper (`./mvnw`).
-- Services: `auth-service`, `product-service`, `customer-service`, `order-service`, `api-gateway`, `discovery-service`.
+- Services: `auth-service`, `product-service`, `customer-service`, `order-service`, `payment-service`, `api-gateway`, `discovery-service`.
+- `payment-service` charges orders through the `PaymentGateway` port; the default adapter is a fake gateway with Stripe's test payment methods (`showcase.payment.provider=fake`). Real Stripe keys are test-mode only (`sk_test_…`), never committed.
 - Shared modules: `common-lib` (exceptions, pagination, filters, error handling and common messaging) and `events-contract` (RabbitMQ messages).
 - Package base: `com.showcase.<service>`.
 - Language: everything in the repository is in English (documentation, comments, tests, logs, commit messages). The only exception is the `*_es.properties` bundles, because the API also answers in Spanish with `Accept-Language: es`.

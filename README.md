@@ -8,7 +8,7 @@ It can be started in two ways: with **Docker Compose** for day-to-day developmen
 
 ## What's included
 
-- **4 business microservices:** `auth-service` (users, roles and OAuth2), `product-service`, `customer-service` and `order-service`.
+- **5 business microservices:** `auth-service` (users, roles and OAuth2), `product-service`, `customer-service`, `order-service` and `payment-service` (charges the orders through a payment gateway).
 - **Infrastructure:** API Gateway (Spring Cloud Gateway) and service discovery (Eureka on Docker Compose, the Kubernetes API with Spring Cloud Kubernetes on the cluster).
 - **Persistence:** JPA + PostgreSQL, one database per service, migrations with Flyway.
 - **Paginated listings** with `Page` and **dynamic filters** (`?filter=field:operator:value`).
@@ -37,7 +37,7 @@ On Windows (PowerShell or CMD) use `mvnw.cmd verify`.
 | End to end against the system in Docker | With the system running (`docker compose up -d --build`): `./mvnw -Pe2e -pl e2e-tests verify` |
 | End to end against Kubernetes | With the kind cluster deployed: `k8s/e2e.sh` (through https://showcase.localhost) |
 
-The end-to-end tests ([e2e-tests](e2e-tests/src/test/java/com/showcase/e2e/ShowcaseE2EIT.java)) do what a real client does, all through the gateway: login with authorization code + PKCE on the auth-service form, creation of a product and a customer, an order the saga confirms by deducting the stock, a cancellation that returns it, and an out-of-stock order rejected with 422.
+The end-to-end tests ([e2e-tests](e2e-tests/src/test/java/com/showcase/e2e/ShowcaseE2EIT.java)) do what a real client does, all through the gateway: login with authorization code + PKCE on the auth-service form, creation of a product and a customer, an order whose stock the saga reserves and that is confirmed when it is paid with a test card, a cancellation that returns the stock, a declined card that rejects the order and returns its stock, and an out-of-stock order rejected with 422.
 
 ## Structure
 
@@ -49,6 +49,7 @@ The end-to-end tests ([e2e-tests](e2e-tests/src/test/java/com/showcase/e2e/Showc
 | `product-service` | Catalog of products and categories, and stock management (port 8081) |
 | `customer-service` | Customers and their addresses (port 8082) |
 | `order-service` | Orders and their lines; queries customers and products with Feign and Resilience4j (port 8083) |
+| `payment-service` | Payments of the orders through a payment gateway (a fake one with Stripe's test cards by default); takes part in the order saga (port 8084) |
 | `discovery-service` | Service registry with Eureka (port 8761) |
 | `api-gateway` | Single entry point: validates the token, routes, rate limits requests and aggregates Swagger (port 8080) |
 | `coverage-report` | Aggregated JaCoCo coverage report of all modules |
@@ -69,7 +70,7 @@ Requirement: Docker with Compose. The images are compiled inside Docker, so you 
 docker compose up -d --build
 ```
 
-The first run takes a few minutes (it downloads the dependencies and compiles the 6 services). Passwords come from a `.env` file (copy [.env.example](.env.example)); without it, development values are used.
+The first run takes a few minutes (it downloads the dependencies and compiles the 7 services). Passwords come from a `.env` file (copy [.env.example](.env.example)); without it, development values are used.
 
 | Console | URL |
 |---|---|
@@ -266,7 +267,7 @@ It listens on port 8083. To create orders it queries customer-service (shipping 
 |---|---|---|
 | Orders | `POST`, `GET /{id}`, `GET`, `PUT /{id}` (changes the shipping address of an order that is not closed) on `/api/v1/orders` | `order:read` / `order:write` |
 | A customer's orders | `GET /api/v1/orders/by-customer/{customerId}` (paginated, from most recent to oldest) | `order:read` |
-| Cancel | `PUT /api/v1/orders/{id}/cancel` (confirmed orders only; a pending order responds 422 `ORDER_NOT_CANCELLABLE`) | `order:write` |
+| Cancel | `PUT /api/v1/orders/{id}/cancel` (orders awaiting payment or confirmed; a pending order responds 422 `ORDER_NOT_CANCELLABLE`) | `order:write` |
 | Delete | `DELETE /api/v1/orders/{id}` (soft delete of cancelled or rejected orders) | `order:write` and ADMIN role |
 
 The request only carries products and quantities: the name and price are copied from product-service and the shipping address is the customer's primary one, so that the order does not change if the catalog later does.
@@ -286,6 +287,36 @@ The request only carries products and quantities: the name and price are copied 
 
 The user's JWT is forwarded on each call, so their own permissions apply in the other service. The calls are made before opening the transaction, so as not to hold a database connection while waiting for the response.
 
+## Start payment-service locally
+
+With PostgreSQL in Docker. It has no sample data: payments are created by the order saga.
+
+```bash
+./mvnw -pl payment-service spring-boot:test-run -Dspring-boot.run.profiles=dev
+```
+
+It listens on port 8084 and never calls another service synchronously: it receives the amount to charge in the `order.payment-requested` event and answers with `payment.completed` or `payment.failed`.
+
+| Resource | Endpoints | Permissions |
+|---|---|---|
+| Payments | `GET /api/v1/payments` (paginated), `GET /api/v1/payments/{id}` | `payment:read` |
+| An order's payment | `GET /api/v1/payments/orders/{orderId}` | `payment:read` |
+| Pay an order | `POST /api/v1/payments/orders/{orderId}/confirm` with `{ "paymentMethodId": "pm_card_visa" }` | `payment:write` |
+
+| Resource | Filters | Sorting |
+|---|---|---|
+| Payments | `status` (eq, in), `orderId` (eq), `customerId` (eq), `currency` (eq), `amount` (gte, lte, between), `createdAt` (gte, lte, between) | `id`, `amount`, `status`, `createdAt` |
+
+There is no frontend: the card is "entered" with Stripe's test payment methods, which is what Stripe.js would send from a browser. The gateway is chosen with `PAYMENT_PROVIDER`; for now the only one is `fake`, which behaves like Stripe in test mode without an account or Internet access:
+
+| Payment method | Result |
+|---|---|
+| `pm_card_visa`, `pm_card_mastercard` | Charged: the payment becomes `SUCCEEDED` and the order `CONFIRMED` |
+| `pm_card_chargeDeclined`, `pm_card_chargeDeclinedInsufficientFunds`, `pm_card_chargeDeclinedExpiredCard` | Declined: the payment becomes `FAILED`, the order `REJECTED` (`PAYMENT_FAILED`) and its stock is released |
+| `pm_card_threeDSecure2Required` | Asks for 3-D Secure (`REQUIRES_ACTION`) |
+
+A payment goes `PENDING` → `REQUIRES_PAYMENT_METHOD` → `SUCCEEDED` / `FAILED`, and when its order is cancelled it becomes `CANCELLED` (not charged yet) or `REFUNDED` (already charged). If the charge succeeds after the order was cancelled, the payment is refunded at once.
+
 ## Messaging with RabbitMQ
 
 Feign is used for synchronous queries (checking that something exists); everything that changes the state of another service goes through RabbitMQ.
@@ -297,14 +328,15 @@ Feign is used for synchronous queries (checking that something exists); everythi
 | User sign-up → customer profile | auth `user.registered` → customer creates the customer (no addresses) |
 | User deactivated or deleted | auth `user.disabled` → customer marks the customer as inactive |
 | Account locked | auth `account.locked` → customer records it in its log (the lock is temporary and does not change the customer) |
-| Order creation saga | order creates the `PENDING` order and publishes `order.created` → product reserves the stock of all the lines or none and responds `stock.reserved` or `stock.reservation-failed` → order moves the order to `CONFIRMED` or `REJECTED` (with the reason in `rejectionReason`) |
-| Cancellation (compensation) | order cancels a `CONFIRMED` order and publishes `order.cancelled` → product returns the stock and responds `stock.released` |
+| Order creation saga | order creates the `PENDING` order and publishes `order.created` → product reserves the stock of all the lines or none and responds `stock.reserved` or `stock.reservation-failed` → with the stock reserved, order moves the order to `AWAITING_PAYMENT` and publishes `order.payment-requested`; without it, to `REJECTED` (with the reason in `rejectionReason`) |
+| Payment | payment creates the payment → the user confirms it with a card → payment responds `payment.completed` or `payment.failed` → order moves the order to `CONFIRMED`, or to `REJECTED` (`PAYMENT_FAILED`) and publishes `order.rejected` → product releases the stock |
+| Cancellation (compensation) | order cancels an `AWAITING_PAYMENT` or `CONFIRMED` order and publishes `order.cancelled` → product returns the stock and responds `stock.released`, and payment cancels the payment or refunds the charge |
 
 An order's lines are fixed on creation: they are what the saga reserves. That is why `PUT /orders/{id}` only changes the shipping address.
 
 ### Topology
 
-- One durable `topic` exchange per publishing service: `auth.events`, `order.events` and `product.events`. The routing key is the event type (`<entity>.<action>`).
+- One durable `topic` exchange per publishing service: `auth.events`, `order.events`, `product.events` and `payment.events`. The routing key is the event type (`<entity>.<action>`).
 - One durable queue per consumer and event (`<service>.<event>`, e.g. `product-service.order-created`). All replicas of a service listen to the same queue, so each message is processed by only one.
 - Each queue sends its rejected messages to the service's DLX (`<service>.dlx`), which leaves them in its DLQ (`<queue>.dlq`).
 - The names are in `application.yml` (`showcase.messaging`); exchanges, queues and bindings are declared at startup.
@@ -328,7 +360,7 @@ All messages carry the same JSON envelope:
 
 ### DLQ administration (ADMIN only)
 
-In each service that consumes events (customer, product and order):
+In each service that consumes events (customer, product, order and payment):
 
 | Endpoint | What it does |
 |---|---|
@@ -346,6 +378,7 @@ The whole API is used through `http://localhost:8080`. The gateway discovers eac
 | `/api/v1/products/**`, `/api/v1/categories/**` | product-service |
 | `/api/v1/customers/**` | customer-service |
 | `/api/v1/orders/**` | order-service |
+| `/api/v1/payments/**` | payment-service |
 | `/api/v1/admin/{service}/dead-letters/**` | That service's DLQs (the gateway strips the prefix) |
 
 | Function | Behavior |

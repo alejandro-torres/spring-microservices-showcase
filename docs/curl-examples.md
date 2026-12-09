@@ -1,6 +1,6 @@
 # curl examples
 
-A tour of the API with `curl` through the gateway: getting a token, paginated listings, each error code in English and Spanish, logout, finding a trace in Zipkin and following an order through RabbitMQ.
+A tour of the API with `curl` through the gateway: getting a token, paginated listings, each error code in English and Spanish, logout, finding a trace in Zipkin, following an order through RabbitMQ and paying it.
 
 Requirements:
 - The system started with `docker compose up -d --build`; see the [README](../README.md).
@@ -383,13 +383,14 @@ An order's trace goes through api-gateway, order-service, `order_db`, RabbitMQ, 
 > On Kubernetes, the RabbitMQ console opens with `kubectl -n showcase port-forward svc/rabbitmq 15672` and the URLs in this section work the same.
 
 The console is at http://localhost:15672 (user `admin`, password `admin-dev`). The exchanges are:
-- `order.events`: `order.created` and `order.cancelled`.
-- `product.events`: `stock.reserved` and `stock.reservation-failed`.
+- `order.events`: `order.created`, `order.payment-requested`, `order.rejected` and `order.cancelled`.
+- `product.events`: `stock.reserved`, `stock.reservation-failed` and `stock.released`.
+- `payment.events`: `payment.completed` and `payment.failed`.
 - `auth.events`.
 
 Each service has its queues, for example `product-service.order-created` or `order-service.stock-reserved`, and each queue its `.dlq`.
 
-An order starts `PENDING`, the saga reserves the stock and within a second or two it becomes `CONFIRMED`:
+An order starts `PENDING`, the saga reserves the stock and within a second it becomes `AWAITING_PAYMENT`; once it is paid ([section 7](#7-pay-an-order)) it becomes `CONFIRMED`:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" $GW/api/v1/orders/<id>
@@ -435,4 +436,34 @@ Messages that fail after the retries end up in their queue's DLQ. They are viewe
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" $GW/api/v1/admin/product-service/dead-letters
+```
+
+## 7. Pay an order
+
+When the stock is reserved, payment-service creates the order's payment and waits for a payment method. There is no frontend: the card is one of Stripe's test payment methods, and by default the gateway is a fake one that behaves like Stripe in test mode. The `USER` and `ADMIN` roles have `payment:read` and `payment:write`.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" $GW/api/v1/payments/orders/<id>
+```
+
+The payment is `REQUIRES_PAYMENT_METHOD`. Pay it with a card that is charged:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"paymentMethodId":"pm_card_visa"}' $GW/api/v1/payments/orders/<id>/confirm
+```
+
+The payment becomes `SUCCEEDED`, payment-service publishes `payment.completed` and within a second the order is `CONFIRMED`.
+
+With a declined card (`pm_card_chargeDeclined`, `pm_card_chargeDeclinedInsufficientFunds` or `pm_card_chargeDeclinedExpiredCard`) the payment becomes `FAILED` with the gateway's code in `failureCode`, the order `REJECTED` with reason `PAYMENT_FAILED`, and product-service releases its stock.
+
+| Error | When |
+|---|---|
+| 400 `INVALID_PAYMENT_METHOD` | The payment method is not one of the test ones |
+| 404 `ORDER_PAYMENT_NOT_FOUND` | The order has no payment (its stock is not reserved yet, or the reservation failed) |
+| 422 `PAYMENT_NOT_CONFIRMABLE` | The payment is no longer waiting for a payment method (it was already paid, failed or cancelled) |
+
+Cancelling a paid order (`PUT /api/v1/orders/<id>/cancel`) returns the stock and refunds the charge: the payment becomes `REFUNDED`. Payments are listed with the same filters as the other resources:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$GW/api/v1/payments?filter=status:eq:SUCCEEDED&sort=createdAt&direction=desc"
 ```
