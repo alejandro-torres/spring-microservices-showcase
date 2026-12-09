@@ -16,3 +16,4 @@ create_database auth "$AUTH_DB_PASSWORD" auth_db
 create_database product "$PRODUCT_DB_PASSWORD" product_db
 create_database customer "$CUSTOMER_DB_PASSWORD" customer_db
 create_database "order" "$ORDER_DB_PASSWORD" order_db
+create_database "payment" "$PAYMENT_DB_PASSWORD" payment_db

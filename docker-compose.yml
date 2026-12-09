@@ -34,6 +34,7 @@ services:
       PRODUCT_DB_PASSWORD: ${PRODUCT_DB_PASSWORD:-product-dev}
       CUSTOMER_DB_PASSWORD: ${CUSTOMER_DB_PASSWORD:-customer-dev}
       ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:-order-dev}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD:-payment-dev}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh:ro
@@ -79,6 +80,7 @@ services:
       PRODUCT_RABBITMQ_PASSWORD: ${PRODUCT_RABBITMQ_PASSWORD:-product-dev}
       CUSTOMER_RABBITMQ_PASSWORD: ${CUSTOMER_RABBITMQ_PASSWORD:-customer-dev}
       ORDER_RABBITMQ_PASSWORD: ${ORDER_RABBITMQ_PASSWORD:-order-dev}
+      PAYMENT_RABBITMQ_PASSWORD: ${PAYMENT_RABBITMQ_PASSWORD:-payment-dev}
     volumes:
       - ./docker/rabbitmq/setup-users.sh:/setup-users.sh:ro
     depends_on:
@@ -171,6 +173,22 @@ services:
       DB_PASSWORD: ${ORDER_DB_PASSWORD:-order-dev}
       RABBITMQ_USERNAME: order-service
       RABBITMQ_PASSWORD: ${ORDER_RABBITMQ_PASSWORD:-order-dev}
+    depends_on: *service-depends
+
+  # Payments with a fake gateway that answers like Stripe's test mode (pm_card_visa, pm_card_chargeDeclined...).
+  payment-service:
+    build:
+      context: .
+      dockerfile: payment-service/Dockerfile
+    image: showcase/payment-service
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:postgresql://postgres:5432/payment_db
+      DB_USERNAME: payment
+      DB_PASSWORD: ${PAYMENT_DB_PASSWORD:-payment-dev}
+      RABBITMQ_USERNAME: payment-service
+      RABBITMQ_PASSWORD: ${PAYMENT_RABBITMQ_PASSWORD:-payment-dev}
+      PAYMENT_PROVIDER: fake
     depends_on: *service-depends
 
   api-gateway:

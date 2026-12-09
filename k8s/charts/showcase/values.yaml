@@ -48,11 +48,13 @@ secrets:
     product: product-dev
     customer: customer-dev
     order: order-dev
+    payment: payment-dev
   rabbitmq:
     auth: auth-dev
     product: product-dev
     customer: customer-dev
     order: order-dev
+    payment: payment-dev
   # JWT RSA keys in PEM (PKCS#8 and X.509). k8s/deploy.sh generates them and they are passed with --set-file.
   jwtPrivateKey: ""
   jwtPublicKey: ""
@@ -83,7 +85,7 @@ services:
     rabbitmq: auth
     redis: true
     # All validate the JWTs with its public key (/oauth2/jwks).
-    clients: [api-gateway, product-service, customer-service, order-service]
+    clients: [api-gateway, product-service, customer-service, order-service, payment-service]
   product-service:
     port: 8081
     replicas: 3
@@ -112,6 +114,13 @@ services:
       minReplicas: 2
       maxReplicas: 4
       targetCPUUtilizationPercentage: 70
+  # Talks only to RabbitMQ (the saga) and receives the payment confirmations through the gateway.
+  payment-service:
+    port: 8084
+    replicas: 1
+    database: payment
+    rabbitmq: payment
+    clients: [api-gateway]
   api-gateway:
     port: 8080
     managementPort: 8081

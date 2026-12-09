@@ -6,7 +6,7 @@
 #
 # Before installing (see docs/kubernetes.md):
 #   - In the database: one user and one database per service, as in docker/postgres/init-databases.sh
-#     (auth/auth_db, product/product_db, customer/customer_db, order/order_db).
+#     (auth/auth_db, product/product_db, customer/customer_db, order/order_db, payment/payment_db).
 #   - In RabbitMQ: one user per service with the permissions of docker/rabbitmq/setup-users.sh.
 #   - The Secrets of each microservice (secrets.create: false), with the same keys the chart creates:
 #     DB_PASSWORD, RABBITMQ_PASSWORD, SPRING_DATA_REDIS_PASSWORD and, in auth-service, INTERNAL_CLIENT_SECRET,
@@ -88,6 +88,8 @@ services:
   auth-service:
     replicas: 2
   customer-service:
+    replicas: 2
+  payment-service:
     replicas: 2
   api-gateway:
     replicas: 2
