@@ -1,0 +1,10 @@
+# Development profile: debug logs and all the traces (there is no sample data: payments are created by the saga).
+logging:
+  level:
+    com.showcase: DEBUG
+
+management:
+  tracing:
+    sampling:
+      # In development all traces are kept.
+      probability: 1.0
