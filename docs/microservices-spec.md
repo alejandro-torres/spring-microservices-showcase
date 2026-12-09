@@ -299,6 +299,7 @@ Rules:
 - Routes to the 4 microservices through Eureka (`lb://product-service`, etc.) with the `/api/v1/...` prefix.
 - **Rate limiting** with `RequestRateLimiter` + Redis (token bucket): limit per authenticated user (JWT `sub` claim) and per IP for public routes. Values configurable per route (e.g. 20 requests/second with bursts of 40; login more restrictive, 5/minute). On exceeding it, returns 429 with `Retry-After` and the common error format.
 - Resilience4j circuit breaker per route with a fallback returning 503 in the common format.
+- Resilience4j bulkhead per route (200 concurrent calls by default, `GATEWAY_BULKHEAD_MAX_CONCURRENT_CALLS`). A full bulkhead answers 503 but is not counted as a failure by the circuit breaker, so a traffic peak never cuts off a healthy service.
 - Global filter that generates or propagates the `traceId` and returns it in the `X-Trace-Id` response header.
 - Centralized CORS configuration.
 - Aggregated Swagger UI with the documentation of all services.
@@ -414,6 +415,7 @@ The system must work correctly with several instances of each microservice at on
 - All `@Scheduled` tasks (outbox publisher, `processed_event` cleanup, automatic account unlock, expired token cleanup) are annotated with `@SchedulerLock`, so that only one replica runs them at any moment.
 - `shedlock` table created by Flyway in each database that needs it.
 - `lockAtMostFor` (in case the replica dies holding the lock) and `lockAtLeastFor` configured on each task; values in `application.yml`.
+- The outbox publisher runs every 500 ms with `lockAtLeastFor` of 0.1 s (`showcase.messaging.outbox.*`), so each saga step waits at most about half a second for its event; with `lockAtLeastFor` close to the interval, the lock itself would set the pace.
 - The outbox publisher also processes events in batches with `SELECT ... FOR UPDATE SKIP LOCKED` as a second protection against duplicates.
 
 ## Distributed locks with Redisson

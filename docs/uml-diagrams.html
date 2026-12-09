@@ -1634,7 +1634,7 @@ sequenceDiagram
   participant SH as tabla shedlock
   participant OB as tabla outbox_event
   participant MQ as RabbitMQ
-  par every 5 seconds on both replicas
+  par every 500 ms on both replicas
     R1->>SH: UPDATE shedlock SET lock_until = now + 30 s WHERE name = outboxPublisher AND lock_until &lt;= now
     SH-->>R1: 1 row · lock acquired
   and

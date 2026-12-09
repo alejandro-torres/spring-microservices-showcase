@@ -64,7 +64,8 @@ and `kubectl -n showcase port-forward svc/api-gateway 8080:8080` (with Docker Co
   [docker/postgres/init-databases.sh](../docker/postgres/init-databases.sh).
 - **RabbitMQ** (StatefulSet): one user per service with [docker/rabbitmq/setup-users.sh](../docker/rabbitmq/setup-users.sh),
   launched by a Job. The pod is not ready until the users exist, so no service starts unable to authenticate.
-- **Redis** (StatefulSet) and **Zipkin** (only without the cluster observability).
+- **Redis** (StatefulSet) and **Zipkin** (only without the cluster observability). Zipkin keeps traces in memory:
+  `zipkin.maxSpans` (50,000) caps them and `zipkin.javaOpts` sizes the heap from the pod's memory limit.
 - **JWT RSA key**: `deploy.sh` generates it in `k8s/.secrets/` (outside Git) and it goes in the `auth-service` Secret.
 - **PostgreSQL connections**: each replica opens at most `databasePoolSize` (5) and the chart's PostgreSQL allows
   `postgres.maxConnections` (200), so all replicas fit with the HPA at its maximum and in the middle of a rolling
