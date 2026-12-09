@@ -634,3 +634,56 @@ After the 9 phases, the system is also deployed on Kubernetes, in `k8s/`, withou
 3. No Eureka on Kubernetes: Spring Cloud Kubernetes for the gateway (`lb://`) and the Feign clients. Compose keeps `discovery-service`.
 4. Production: Ingress (Traefik) with HTTPS from cert-manager on `showcase.localhost`, gateway with trusted proxies and `RATE_LIMIT_TRUSTED_PROXY_HOPS=1`, HPA on product and order (demonstrated under load), PodDisruptionBudget, NetworkPolicies (only the gateway receives external traffic and each service only talks to what it needs), rolling update and `helm rollback`, and non-root containers with a read-only file system.
 5. CI and documentation: GitHub Actions job that creates kind, installs the chart and runs the e2e tests; `docs/kubernetes.md` (install, scale, upgrade, roll back, investigate failures with kubectl and Grafana by `traceId`); and `values-prod.yaml` for managed databases, Redis and RabbitMQ.
+
+# Extension: payments with Stripe
+A new business microservice, `payment-service` (port 8084, package `com.showcase.payment`), charges confirmed-stock orders through a payment gateway. The real gateway is Stripe in **test mode**; a fake gateway with the same behaviour is the default, so the build, the e2e tests, Compose and kind work without a Stripe account or Internet access. There is no frontend: the card is "entered" with Stripe's test payment methods, in the same way that Stripe.js would do it from a browser.
+
+## Saga with payment
+The choreography saga gains a step between the stock reservation and the confirmation:
+
+| From | Event | To | Who reacts |
+|---|---|---|---|
+| `PENDING` | `stock.reserved` | `AWAITING_PAYMENT` | `order-service` publishes `order.payment-requested` (orderId, customerId, amount, currency) |
+| `PENDING` | `stock.reservation-failed` | `REJECTED` | nobody (no stock to release) |
+| `AWAITING_PAYMENT` | `payment.completed` | `CONFIRMED` | nobody |
+| `AWAITING_PAYMENT` | `payment.failed` | `REJECTED` (reason `PAYMENT_FAILED` or `PAYMENT_EXPIRED`) | `order-service` publishes `order.rejected` with the lines → `product-service` releases the stock |
+| `AWAITING_PAYMENT` | cancellation by the user | `CANCELLED` | `order.cancelled` → `product-service` releases the stock and `payment-service` cancels the payment |
+| `CONFIRMED` | cancellation by the user | `CANCELLED` | `order.cancelled` → `product-service` releases the stock and `payment-service` refunds the charge |
+
+- `PENDING` still cannot be cancelled (422): the stock reservation is in flight.
+- `order-service` ignores, with a log line, a `payment.completed` or `payment.failed` for an order that is no longer `AWAITING_PAYMENT`. The race "the user cancels while the charge succeeds" is resolved in `payment-service` (see below), not in the order.
+- The order's amount travels in the event, so `payment-service` never calls `order-service` synchronously.
+
+## payment-service
+- **Domain:** `Payment` (orderId unique, amount in minor units, currency, status, provider reference, failure code, refunded flag), with soft delete and `@Version`. Statuses: `PENDING` → `REQUIRES_PAYMENT_METHOD` → `PROCESSING` → `SUCCEEDED` / `FAILED` / `CANCELLED`, and `SUCCEEDED` → `REFUNDED`; `REQUIRES_ACTION` when the card asks for 3-D Secure. The transitions are validated in the domain, like `OrderStatus`.
+- **Port `PaymentGateway`** (`application/client`) with `createIntent`, `confirm`, `cancel` and `refund`, and two adapters in `infrastructure/client/impl`:
+  - `StripePaymentGatewayImpl` with `stripe-java`. Every call sends an idempotency key derived from the order (`intent-<orderId>`, `refund-<orderId>`), so a retry never charges twice. Timeouts, Resilience4j retry (only on idempotent calls) and circuit breaker.
+  - `FakePaymentGatewayImpl`: same contract and the same test payment methods (`pm_card_visa` succeeds, `pm_card_chargeDeclined` fails, `pm_card_threeDSecure2Required` asks for 3-D Secure).
+  - Chosen with `showcase.payment.provider=fake|stripe` (default `fake`). The service refuses to start with a live key (`sk_live_…`): this is a showcase.
+- **No remote calls inside a transaction.** On `order.payment-requested`: transaction 1 registers the event and stores the `Payment` as `PENDING`; then the Stripe call, outside any transaction; transaction 2 stores the intent id and the new status. If the service dies between them, a ShedLock job retries the `PENDING` payments older than one minute; the idempotency key makes the retry safe.
+- **Confirmation without a frontend:** `POST /api/v1/payments/orders/{orderId}/confirm` with `{ "paymentMethodId": "pm_card_visa" }` confirms the intent from the server, which is what Stripe.js would do in a browser. The synchronous answer of the confirmation already moves the payment; the webhook is the source of truth and both paths apply the same idempotent transitions.
+- **Webhook:** `POST /api/v1/payments/webhooks/stripe`, public through the gateway (no JWT) and with its own rate limit. It verifies the `Stripe-Signature` header with the webhook secret (400 if it fails), ignores events it does not handle, and registers each Stripe event id with `ProcessedEventRegistry` (as a name-based UUID, `UUID.nameUUIDFromBytes`) in the same transaction as the change. Handled: `payment_intent.succeeded`, `payment_intent.payment_failed`, `payment_intent.requires_action`, `payment_intent.canceled` and `charge.refunded`.
+- **Events** (through the outbox, exchange `payment.events`): `payment.completed` and `payment.failed` (`PaymentCompletedMessageDTO`, `PaymentFailedMessageDTO` with the reason). Consumed: `order.payment-requested` and `order.cancelled`.
+- **Cancellation and refund:** on `order.cancelled`, a payment that has not succeeded is cancelled at the gateway and one that has succeeded is refunded. If the charge succeeds after the cancellation (the webhook arrives late), the `Payment` already knows its order was cancelled and refunds it straight away. A refund publishes nothing: the order is already `CANCELLED`.
+- **Expiry:** a ShedLock job cancels the payments still waiting for a payment method after `showcase.payment.expiry` (default 15 minutes) and publishes `payment.failed` with reason `PAYMENT_EXPIRED`, so a reserved stock is never left blocked.
+- **API:** `GET /api/v1/payments` (paginated, filters on `status`, `orderId`, `currency` and `createdAt`; `payment:read`), `GET /api/v1/payments/{id}`, `GET /api/v1/payments/orders/{orderId}` and the confirmation (`payment:write`). The `client_secret` is never returned: without a frontend it is not needed and it lets anyone confirm the payment.
+- **Secrets:** `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` from the environment (Compose `.env`, Kubernetes Secret), never logged or stored.
+
+## Infrastructure
+- **RabbitMQ:** exchange `payment.events`; new queues `payment-service.order-payment-requested`, `payment-service.order-cancelled`, `order-service.payment-completed`, `order-service.payment-failed` and `product-service.order-rejected`, each with its DLQ, and a RabbitMQ user for `payment-service`.
+- **PostgreSQL:** database and user `payment`, with Flyway (`payment`, `outbox_event`, `processed_event`, `shedlock`).
+- **Gateway:** routes `/api/v1/payments/**` (JWT) and the webhook (no JWT), and the new scopes in `auth-service`.
+- **Compose:** `payment-service` with the fake gateway; optional profile `stripe` that switches it to Stripe and adds the Stripe CLI (`stripe listen --forward-to payment-service:8084/api/v1/payments/webhooks/stripe`), so webhooks arrive without exposing anything to the Internet.
+- **Kubernetes:** Deployment, Service, ConfigMap and Secret in the chart; `provider: fake` in `values.yaml`. With `stripe`, a NetworkPolicy egress to port 443 outside the cluster's ranges (NetworkPolicies do not filter by DNS name) and the webhook through the Ingress.
+- **Observability:** metrics `payments_total{status}` and the gateway's latency and circuit breaker state, a Grafana panel and an alert when the failure rate or the open circuit breaker exceed a threshold. The `traceId` follows the payment from the order to the webhook.
+
+## Tests
+- Unit tests of the domain (transitions) and of the `*ServiceImpl` classes with a mocked `PaymentGateway`, including the late-success-after-cancellation case.
+- `IT` with Testcontainers: PostgreSQL and RabbitMQ for the saga, and `stripe/stripe-mock` for `StripePaymentGatewayImpl`. The webhook is tested with payloads signed in the test with the same algorithm as Stripe (HMAC-SHA256 over `timestamp.payload`).
+- e2e (fake gateway): paid order → `CONFIRMED`; declined card → `REJECTED` and the stock is back; cancellation of a paid order → `CANCELLED` and the payment `REFUNDED`.
+
+## Pull requests
+1. Specification (this section).
+2. `payment-service` with the fake gateway: domain, persistence, API, messaging, the saga changes in `order-service` and `product-service`, gateway, scopes, Compose and e2e.
+3. Stripe: `StripePaymentGatewayImpl`, webhook, Resilience4j, expiry and recovery jobs, the `stripe` Compose profile and the `stripe-mock` IT.
+4. Kubernetes, observability and documentation: chart, NetworkPolicies, metrics and dashboard, curl examples, diagrams, README and CLAUDE.md.
