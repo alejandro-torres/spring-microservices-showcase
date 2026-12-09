@@ -86,7 +86,7 @@ class OrderTest {
         private final ShippingAddress newAddress = new ShippingAddress("High Street 5", "Sevilla", "41001", "ES");
 
         @ParameterizedTest(name = "{0}")
-        @CsvSource({"PENDING", "CONFIRMED"})
+        @CsvSource({"PENDING", "AWAITING_PAYMENT", "CONFIRMED"})
         @DisplayName("changes the address of an open order without touching its lines")
         void changeShippingAddress_openOrder_shouldChangeAddress(OrderStatus status) {
             var order = order(status);
@@ -127,7 +127,9 @@ class OrderTest {
 
         @ParameterizedTest(name = "{0} -> {1}: {2}")
         @CsvSource({
-                "PENDING, CONFIRMED, true", "PENDING, REJECTED, true", "PENDING, CANCELLED, false",
+                "PENDING, AWAITING_PAYMENT, true", "PENDING, REJECTED, true", "PENDING, CONFIRMED, false",
+                "PENDING, CANCELLED, false", "AWAITING_PAYMENT, CONFIRMED, true", "AWAITING_PAYMENT, REJECTED, true",
+                "AWAITING_PAYMENT, CANCELLED, true", "AWAITING_PAYMENT, PENDING, false",
                 "CONFIRMED, CANCELLED, true", "CONFIRMED, REJECTED, false", "CONFIRMED, PENDING, false",
                 "REJECTED, CANCELLED, false", "CANCELLED, CONFIRMED, false"})
         @DisplayName("only the lifecycle transitions are allowed")
@@ -136,17 +138,37 @@ class OrderTest {
         }
 
         @Test
-        @DisplayName("confirm and cancel change the status; reject also stores the reason")
+        @DisplayName("awaitPayment, confirm and cancel change the status; reject also stores the reason")
         void transitions_shouldChangeStatus() {
             var confirmed = pending();
+            var unpaid = pending();
             var rejected = pending();
+            confirmed.awaitPayment();
             confirmed.confirm();
+            unpaid.awaitPayment();
             rejected.reject("INSUFFICIENT_STOCK");
-            confirmed.cancel();
 
-            assertThat(confirmed.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+            assertThat(confirmed.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+            assertThat(unpaid.getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
             assertThat(rejected.getStatus()).isEqualTo(OrderStatus.REJECTED);
             assertThat(rejected.getRejectionReason()).isEqualTo("INSUFFICIENT_STOCK");
+
+            confirmed.cancel();
+            unpaid.cancel();
+
+            assertThat(confirmed.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+            assertThat(unpaid.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        }
+
+        @Test
+        @DisplayName("an order waiting for its payment is rejected when the payment fails")
+        void reject_awaitingPayment_shouldReject() {
+            var order = order(OrderStatus.AWAITING_PAYMENT);
+
+            order.reject("PAYMENT_FAILED");
+
+            assertThat(order.getStatus()).isEqualTo(OrderStatus.REJECTED);
+            assertThat(order.getRejectionReason()).isEqualTo("PAYMENT_FAILED");
         }
 
         @Test
@@ -168,7 +190,7 @@ class OrderTest {
 
         @ParameterizedTest(name = "{0}")
         @CsvSource({"PENDING", "REJECTED", "CANCELLED"})
-        @DisplayName("only a confirmed order is cancelled: a pending one is still in the saga")
+        @DisplayName("only an order awaiting payment or confirmed is cancelled: a pending one is reserving stock")
         void cancel_notConfirmed_shouldThrowNotCancellable(OrderStatus status) {
             assertThatThrownBy(() -> order(status).cancel())
                     .isInstanceOf(BusinessRuleException.class)

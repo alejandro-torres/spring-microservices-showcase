@@ -130,7 +130,7 @@ class OrderApiIT {
                 .andExpect(status().isUnprocessableContent()).andExpect(jsonPath("$.code").value("ORDER_NOT_DELETABLE"));
 
         // product-service rejects the reservation: the order stays REJECTED with the reason and can now be deleted.
-        sagaService.reject(UUID.randomUUID(), id, "INSUFFICIENT_STOCK");
+        sagaService.stockReservationFailed(UUID.randomUUID(), id, "INSUFFICIENT_STOCK");
         mockMvc.perform(get("/api/v1/orders/" + id).with(TestJwt.admin()))
                 .andExpect(jsonPath("$.status").value("REJECTED"))
                 .andExpect(jsonPath("$.rejectionReason").value("INSUFFICIENT_STOCK"));

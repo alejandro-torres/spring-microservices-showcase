@@ -19,6 +19,8 @@ import java.util.Set;
 public class Order extends AuditedModel {
 
     public static final int MAX_ITEMS = 20;
+    /** The store sells in euros: the amount of the payment travels in this currency. */
+    public static final String CURRENCY = "EUR";
     static final int MAX_REASON = 100;
 
     private final Long customerId;
@@ -52,12 +54,20 @@ public class Order extends AuditedModel {
         this.shippingAddress = Objects.requireNonNull(newAddress, "shippingAddress");
     }
 
-    /** product-service has reserved the stock of all the lines. */
+    /** product-service has reserved the stock of all the lines: the order now waits to be paid. */
+    public void awaitPayment() {
+        transitionTo(OrderStatus.AWAITING_PAYMENT);
+    }
+
+    /** payment-service has charged the order. */
     public void confirm() {
         transitionTo(OrderStatus.CONFIRMED);
     }
 
-    /** product-service could not reserve the stock; {@code reason} is the code explaining why. */
+    /**
+     * product-service could not reserve the stock, or payment-service could not charge it; {@code reason} is the
+     * code explaining why.
+     */
     public void reject(String reason) {
         transitionTo(OrderStatus.REJECTED);
         this.rejectionReason = reason == null || reason.length() <= MAX_REASON ? reason
@@ -65,11 +75,12 @@ public class Order extends AuditedModel {
     }
 
     /**
-     * Only a confirmed order is cancelled: its stock is reserved and the cancellation returns it. A pending
-     * order is still in the middle of the saga (it is unknown whether it will be reserved), so it cannot be cancelled.
+     * An order waiting for its payment or confirmed is cancelled: its stock is reserved and the cancellation
+     * returns it. A pending order is still reserving its stock (it is unknown whether it will be reserved), so it
+     * cannot be cancelled.
      */
     public void cancel() {
-        if (status != OrderStatus.CONFIRMED) {
+        if (status != OrderStatus.AWAITING_PAYMENT && status != OrderStatus.CONFIRMED) {
             throw new BusinessRuleException(OrderErrorCode.ORDER_NOT_CANCELLABLE, getId(), status);
         }
         transitionTo(OrderStatus.CANCELLED);

@@ -96,6 +96,14 @@ showcase:
         queue: order-service.stock-reservation-failed
         exchange: product.events
         routing-key: stock.reservation-failed
+      payment-completed:
+        queue: order-service.payment-completed
+        exchange: payment.events
+        routing-key: payment.completed
+      payment-failed:
+        queue: order-service.payment-failed
+        exchange: payment.events
+        routing-key: payment.failed
   # Without a URL, Feign looks up the replicas in Eureka and distributes the calls with Spring Cloud LoadBalancer. A fixed URL
   # (PRODUCT_SERVICE_URL...) skips Eureka: for testing only.
   clients:
