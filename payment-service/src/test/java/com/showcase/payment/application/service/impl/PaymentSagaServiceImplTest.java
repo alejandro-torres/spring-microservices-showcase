@@ -133,7 +133,7 @@ class PaymentSagaServiceImplTest {
             var cancelling = payment(PaymentStatus.REQUIRES_PAYMENT_METHOD, INTENT_ID, true);
             var cancelled = new GatewayPayment(INTENT_ID, PaymentStatus.CANCELLED, null);
             given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID))
-                    .willReturn(new CancellationPlan(cancelling, CancellationAction.CANCEL));
+                    .willReturn(CancellationPlan.of(cancelling, CancellationAction.CANCEL));
             given(gateway.cancel(INTENT_ID)).willReturn(cancelled);
             given(paymentWriter.applyResult(PAYMENT_ID, cancelled))
                     .willReturn(payment(PaymentStatus.CANCELLED, INTENT_ID, true));
@@ -149,13 +149,13 @@ class PaymentSagaServiceImplTest {
         @Test
         @DisplayName("refunds it when the customer paid while the order was being cancelled")
         void cancelForOrder_paidMeanwhile_shouldRefund() {
-            // given
+            // given: the confirmation stored SUCCEEDED first, so the writer ignores the late cancellation
             var cancelling = payment(PaymentStatus.REQUIRES_PAYMENT_METHOD, INTENT_ID, true);
-            var charged = new GatewayPayment(INTENT_ID, PaymentStatus.SUCCEEDED, null);
+            var cancelled = new GatewayPayment(INTENT_ID, PaymentStatus.CANCELLED, null);
             given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID))
-                    .willReturn(new CancellationPlan(cancelling, CancellationAction.CANCEL));
-            given(gateway.cancel(INTENT_ID)).willReturn(charged);
-            given(paymentWriter.applyResult(PAYMENT_ID, charged))
+                    .willReturn(CancellationPlan.of(cancelling, CancellationAction.CANCEL));
+            given(gateway.cancel(INTENT_ID)).willReturn(cancelled);
+            given(paymentWriter.applyResult(PAYMENT_ID, cancelled))
                     .willReturn(payment(PaymentStatus.SUCCEEDED, INTENT_ID, true));
 
             // when
@@ -170,7 +170,7 @@ class PaymentSagaServiceImplTest {
         @DisplayName("refunds a payment that was already charged")
         void cancelForOrder_succeeded_shouldRefund() {
             // given
-            given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID)).willReturn(new CancellationPlan(
+            given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID)).willReturn(CancellationPlan.of(
                     payment(PaymentStatus.SUCCEEDED, INTENT_ID, true), CancellationAction.REFUND));
 
             // when
@@ -185,7 +185,7 @@ class PaymentSagaServiceImplTest {
         @DisplayName("does nothing at the gateway when there is nothing to undo")
         void cancelForOrder_none_shouldNotCallGateway() {
             // given
-            given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID)).willReturn(new CancellationPlan(
+            given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID)).willReturn(CancellationPlan.of(
                     payment(PaymentStatus.FAILED, INTENT_ID, true), CancellationAction.NONE));
 
             // when
@@ -193,6 +193,21 @@ class PaymentSagaServiceImplTest {
 
             // then
             verifyNoInteractions(gateway);
+        }
+
+        @Test
+        @DisplayName("does nothing at the gateway when the order was cancelled before its payment existed")
+        void cancelForOrder_noPayment_shouldNotCallGateway() {
+            // given
+            given(paymentWriter.registerOrderCancellation(EVENT_ID, ORDER_ID))
+                    .willReturn(CancellationPlan.noPayment(ORDER_ID));
+
+            // when
+            sagaService.cancelForOrder(EVENT_ID, ORDER_ID);
+
+            // then
+            verifyNoInteractions(gateway);
+            verify(paymentWriter, never()).markRefunded(any());
         }
     }
 }

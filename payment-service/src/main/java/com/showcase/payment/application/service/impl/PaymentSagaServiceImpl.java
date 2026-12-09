@@ -59,10 +59,14 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
     @Observed(name = "payment.cancel", contextualName = "cancel payment")
     public void cancelForOrder(UUID eventId, Long orderId) {
         CancellationPlan plan = paymentWriter.registerOrderCancellation(eventId, orderId);
-        Payment payment = plan.payment();
+        if (plan.payment().isEmpty()) {
+            return;
+        }
+        Payment payment = plan.payment().get();
         switch (plan.action()) {
             case CANCEL -> {
-                // If the customer paid in the meantime, the gateway answers SUCCEEDED and it is refunded.
+                // If the customer paid in the meantime the payment is already SUCCEEDED: the late cancellation is
+                // ignored and the charge is refunded.
                 Payment updated = paymentWriter.applyResult(payment.getId(),
                         gateway.cancel(payment.getProviderPaymentId()));
                 if (updated.needsRefund()) {

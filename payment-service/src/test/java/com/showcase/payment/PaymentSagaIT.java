@@ -10,6 +10,7 @@ import com.showcase.events.order.OrderPaymentRequestedMessageDTO;
 import com.showcase.payment.application.service.PaymentService;
 import com.showcase.payment.domain.model.Payment;
 import com.showcase.payment.domain.model.PaymentStatus;
+import com.showcase.payment.domain.repository.CancelledOrderRepository;
 import com.showcase.payment.domain.repository.PaymentRepository;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -57,6 +58,9 @@ class PaymentSagaIT {
 
     @Autowired
     private PaymentRepository paymentRepository;
+
+    @Autowired
+    private CancelledOrderRepository cancelledOrders;
 
     @Autowired
     private RabbitTemplate rabbitTemplate;
@@ -198,21 +202,25 @@ class PaymentSagaIT {
 
             // then
             awaitStatus(orderId, PaymentStatus.CANCELLED);
-            assertThat(rabbitTemplate.receive(PAYMENT_EVENTS_PROBE, 2_000)).isNull();
+            assertNoPaymentEvent(orderId);
         }
 
         @Test
-        @DisplayName("a cancellation arriving before the payment request is retried until the payment exists")
-        void cancellationBeforeRequest_shouldBeRetried() {
-            // given
+        @DisplayName("a cancellation arriving before the payment request is recorded and the payment is created "
+                + "cancelled, with no intent and no event")
+        void cancellationBeforeRequest_shouldCreateCancelledPayment() {
+            // given: the cancellation is processed first and recorded
             long orderId = ORDER_IDS.incrementAndGet();
             cancelOrder(orderId);
+            await().atMost(TIMEOUT).until(() -> cancelledOrders.isCancelled(orderId));
 
-            // when: the request arrives during the retries (1 s, 2 s, 4 s)
+            // when
             requestPayment(orderId);
 
             // then
             awaitStatus(orderId, PaymentStatus.CANCELLED);
+            assertThat(paymentService.findByOrderId(orderId).getProviderPaymentId()).isNull();
+            assertNoPaymentEvent(orderId);
         }
     }
 
@@ -237,6 +245,19 @@ class PaymentSagaIT {
     }
 
     /** Next event of the given type that payment-service publishes for that order (discards the others). */
+    /** No event about that order for 2 s (those of other tests are discarded). */
+    private void assertNoPaymentEvent(long orderId) {
+        long deadline = System.currentTimeMillis() + 2_000;
+        while (System.currentTimeMillis() < deadline) {
+            Message message = rabbitTemplate.receive(PAYMENT_EVENTS_PROBE, 500);
+            if (message != null) {
+                assertThat(jsonMapper.readTree(message.getBody()).at("/payload/orderId").asLong())
+                        .as("event %s about order %d", message.getMessageProperties().getType(), orderId)
+                        .isNotEqualTo(orderId);
+            }
+        }
+    }
+
     private JsonNode nextPaymentEvent(String eventType, long orderId) {
         long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
         while (System.currentTimeMillis() < deadline) {

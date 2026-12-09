@@ -106,8 +106,13 @@ public class OrderSagaServiceImpl implements OrderSagaService {
         if (order.getStatus() == OrderStatus.AWAITING_PAYMENT) {
             return true;
         }
-        log.info("Order {} is {}: ignoring {} (payment-service settles the payment of a cancelled order)",
-                order.getId(), order.getStatus(), eventType);
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            log.info("Order {} is CANCELLED: ignoring {} (payment-service settles the payment of a cancelled order)",
+                    order.getId(), eventType);
+        } else {
+            log.warn("Order {} is {}: ignoring {}, which only an order awaiting payment expects", order.getId(),
+                    order.getStatus(), eventType);
+        }
         return false;
     }
 

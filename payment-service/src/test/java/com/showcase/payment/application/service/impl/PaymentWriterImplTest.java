@@ -19,7 +19,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
-import com.showcase.common.domain.exception.ConflictException;
 import com.showcase.common.domain.exception.ResourceNotFoundException;
 import com.showcase.common.domain.messaging.ProcessedEventRegistry;
 import com.showcase.payment.application.client.GatewayPayment;
@@ -32,6 +31,7 @@ import com.showcase.payment.domain.messaging.PaymentEventPublisher;
 import com.showcase.payment.domain.model.CancellationAction;
 import com.showcase.payment.domain.model.Payment;
 import com.showcase.payment.domain.model.PaymentStatus;
+import com.showcase.payment.domain.repository.CancelledOrderRepository;
 import com.showcase.payment.domain.repository.PaymentRepository;
 import java.time.Clock;
 import java.time.ZoneOffset;
@@ -62,11 +62,14 @@ class PaymentWriterImplTest {
     @Mock
     private PaymentMetrics metrics;
 
+    @Mock
+    private CancelledOrderRepository cancelledOrders;
+
     private PaymentWriterImpl writer;
 
     @BeforeEach
     void setUp() {
-        writer = new PaymentWriterImpl(paymentRepository, processedEvents, eventPublisher, metrics,
+        writer = new PaymentWriterImpl(paymentRepository, cancelledOrders, processedEvents, eventPublisher, metrics,
                 Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
@@ -93,6 +96,26 @@ class PaymentWriterImplTest {
             // then
             assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
             verify(metrics).paymentRequested();
+            verify(metrics, never()).paymentCancelled();
+        }
+
+        @Test
+        @DisplayName("creates the payment already CANCELLED when its order was cancelled first")
+        void registerRequest_orderCancelledFirst_shouldCreateCancelled() {
+            // given
+            given(processedEvents.registerIfAbsent(EVENT_ID, "order.payment-requested")).willReturn(true);
+            given(paymentRepository.findByOrderId(ORDER_ID)).willReturn(Optional.empty());
+            given(cancelledOrders.isCancelled(ORDER_ID)).willReturn(true);
+            saveReturnsItsArgument();
+
+            // when
+            Payment payment = writer.registerRequest(EVENT_ID, ORDER_ID, CUSTOMER_ID, AMOUNT, CURRENCY);
+
+            // then
+            assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELLED);
+            assertThat(payment.isOrderCancelled()).isTrue();
+            verify(metrics).paymentRequested();
+            verify(metrics).paymentCancelled();
         }
 
         @Test
@@ -200,6 +223,24 @@ class PaymentWriterImplTest {
         }
 
         @Test
+        @DisplayName("a late answer the payment can no longer take is ignored: a cancellation after the charge")
+        void applyResult_lateCancellationOfCharged_shouldKeepSucceeded() {
+            // given
+            given(paymentRepository.findById(PAYMENT_ID))
+                    .willReturn(Optional.of(payment(PaymentStatus.SUCCEEDED, INTENT_ID, true)));
+
+            // when
+            Payment payment = writer.applyResult(PAYMENT_ID, new GatewayPayment(INTENT_ID, PaymentStatus.CANCELLED,
+                    null));
+
+            // then
+            assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+            assertThat(payment.needsRefund()).isTrue();
+            verify(paymentRepository, never()).save(any());
+            verifyNoInteractions(eventPublisher, metrics);
+        }
+
+        @Test
         @DisplayName("an intermediate status (3-D Secure) publishes nothing")
         void applyResult_requiresAction_shouldNotPublish() {
             // given
@@ -263,7 +304,7 @@ class PaymentWriterImplTest {
 
             // then
             assertThat(plan.action()).isEqualTo(CancellationAction.CANCEL);
-            assertThat(plan.payment().isOrderCancelled()).isTrue();
+            assertThat(plan.payment().orElseThrow().isOrderCancelled()).isTrue();
             verify(processedEvents).registerIfAbsent(EVENT_ID, "order.cancelled");
             verifyNoInteractions(metrics);
         }
@@ -280,20 +321,25 @@ class PaymentWriterImplTest {
 
             // then
             assertThat(plan.action()).isEqualTo(CancellationAction.NONE);
-            assertThat(plan.payment().getStatus()).isEqualTo(PaymentStatus.CANCELLED);
+            assertThat(plan.payment().orElseThrow().getStatus()).isEqualTo(PaymentStatus.CANCELLED);
             verify(metrics).paymentCancelled();
         }
 
         @Test
-        @DisplayName("throws the retryable PAYMENT_NOT_YET_REQUESTED if the payment does not exist yet")
-        void registerOrderCancellation_noPayment_shouldThrowRetryable() {
+        @DisplayName("records the cancellation when the payment does not exist yet, with nothing to do at the gateway")
+        void registerOrderCancellation_noPayment_shouldRecordCancelledOrder() {
             // given
+            given(processedEvents.registerIfAbsent(EVENT_ID, "order.cancelled")).willReturn(true);
             given(paymentRepository.findByOrderId(ORDER_ID)).willReturn(Optional.empty());
 
-            // when / then
-            assertThatThrownBy(() -> writer.registerOrderCancellation(EVENT_ID, ORDER_ID))
-                    .isInstanceOf(ConflictException.class)
-                    .hasFieldOrPropertyWithValue("errorCode", PaymentErrorCode.PAYMENT_NOT_YET_REQUESTED);
+            // when
+            CancellationPlan plan = writer.registerOrderCancellation(EVENT_ID, ORDER_ID);
+
+            // then
+            assertThat(plan.payment()).isEmpty();
+            assertThat(plan.action()).isEqualTo(CancellationAction.NONE);
+            verify(cancelledOrders).register(ORDER_ID, NOW);
+            verify(paymentRepository, never()).save(any());
         }
     }
 

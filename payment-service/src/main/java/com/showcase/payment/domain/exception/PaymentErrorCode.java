@@ -12,7 +12,6 @@ public enum PaymentErrorCode implements ErrorCode {
     INVALID_STATUS_TRANSITION(ErrorCategory.BUSINESS_RULE),
     PAYMENT_NOT_CONFIRMABLE(ErrorCategory.BUSINESS_RULE),
     /** The order was cancelled before its payment was requested: retried until the request arrives. */
-    PAYMENT_NOT_YET_REQUESTED(ErrorCategory.LOCKED),
     PAYMENT_GATEWAY_UNAVAILABLE(ErrorCategory.EXTERNAL_SERVICE);
 
     private final ErrorCategory category;

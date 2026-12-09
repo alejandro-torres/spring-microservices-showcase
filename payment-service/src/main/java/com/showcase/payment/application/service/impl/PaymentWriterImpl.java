@@ -1,6 +1,5 @@
 package com.showcase.payment.application.service.impl;
 
-import com.showcase.common.domain.exception.ConflictException;
 import com.showcase.common.domain.exception.ResourceNotFoundException;
 import com.showcase.common.domain.messaging.ProcessedEventRegistry;
 import com.showcase.events.EventTypes;
@@ -15,15 +14,18 @@ import com.showcase.payment.domain.messaging.PaymentEventPublisher;
 import com.showcase.payment.domain.model.CancellationAction;
 import com.showcase.payment.domain.model.Payment;
 import com.showcase.payment.domain.model.PaymentStatus;
+import com.showcase.payment.domain.repository.CancelledOrderRepository;
 import com.showcase.payment.domain.repository.PaymentRepository;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
@@ -38,6 +40,7 @@ public class PaymentWriterImpl implements PaymentWriter {
     private static final Logger log = LoggerFactory.getLogger(PaymentWriterImpl.class);
 
     private final PaymentRepository paymentRepository;
+    private final CancelledOrderRepository cancelledOrders;
     private final ProcessedEventRegistry processedEvents;
     private final PaymentEventPublisher eventPublisher;
     private final PaymentMetrics metrics;
@@ -46,18 +49,32 @@ public class PaymentWriterImpl implements PaymentWriter {
     /**
      * A repeated event, or another event for the same order, gives back the existing payment: the caller looks
      * at its status to know whether the intent is still to be created (the gateway failed the first time).
+     * <p>
+     * If the order was cancelled before this request arrived, the payment is created already CANCELLED and no
+     * intent is opened. SERIALIZABLE, like {@link #registerOrderCancellation}: each reads what the other writes
+     * (the payment and the cancelled order), so if both run at once PostgreSQL aborts one and its message is
+     * retried, instead of both missing each other.
      */
     @Override
-    @Transactional(timeout = 5)
+    @Transactional(timeout = 5, isolation = Isolation.SERIALIZABLE)
     public Payment registerRequest(UUID eventId, Long orderId, Long customerId, BigDecimal amount,
                                    String currency) {
         if (!processedEvents.registerIfAbsent(eventId, EventTypes.ORDER_PAYMENT_REQUESTED)) {
             log.info("Event {} (order.payment-requested) already processed; resuming its payment", eventId);
         }
         return paymentRepository.findByOrderId(orderId).orElseGet(() -> {
-            Payment saved = paymentRepository.save(Payment.create(orderId, customerId, amount, currency));
+            Payment payment = Payment.create(orderId, customerId, amount, currency);
+            boolean orderCancelled = cancelledOrders.isCancelled(orderId);
+            if (orderCancelled) {
+                payment.cancelForOrder();
+            }
+            Payment saved = paymentRepository.save(payment);
             metrics.paymentRequested();
-            log.info("Payment {} of order {} stored: {} {}", saved.getId(), orderId, amount, currency);
+            if (orderCancelled) {
+                metrics.paymentCancelled();
+            }
+            log.info("Payment {} of order {} stored: {} {} ({})", saved.getId(), orderId, amount, currency,
+                    saved.getStatus());
             return saved;
         });
     }
@@ -73,11 +90,22 @@ public class PaymentWriterImpl implements PaymentWriter {
     /**
      * Only a status change counts: the same answer applied twice (the confirmation's and, later, the webhook's)
      * publishes the event once.
+     * <p>
+     * An answer the payment can no longer take arrived late: another call settled it first (a cancellation that
+     * loses the race against the customer's confirmation finds the payment SUCCEEDED). The payment keeps its
+     * status and the caller decides with it (the cancellation refunds it); failing here would send the message to
+     * the DLQ and leave the money charged.
      */
     @Override
     @Transactional(timeout = 5)
     public Payment applyResult(Long paymentId, GatewayPayment result) {
         Payment payment = find(paymentId);
+        if (payment.getStatus() != result.status() && !payment.getStatus().canTransitionTo(result.status())) {
+            log.warn("Payment {} of order {} is already {}: ignoring the late gateway answer {} for {}",
+                    payment.getId(), payment.getOrderId(), payment.getStatus(), result.status(),
+                    payment.getProviderPaymentId());
+            return payment;
+        }
         if (!payment.moveTo(result.status(), result.failureCode())) {
             return payment;
         }
@@ -101,9 +129,8 @@ public class PaymentWriterImpl implements PaymentWriter {
                             Payment.REASON_FAILED, detailOf(saved), now));
                 }
             }
-            default -> {
-                // REQUIRES_ACTION or PROCESSING: the result is not known yet.
-            }
+            default -> log.info("Payment {} of order {} is {}: waiting for the gateway's final answer",
+                    saved.getId(), saved.getOrderId(), saved.getStatus());
         }
         log.info("Payment {} of order {} moves to {}", saved.getId(), saved.getOrderId(), saved.getStatus());
         return saved;
@@ -114,15 +141,22 @@ public class PaymentWriterImpl implements PaymentWriter {
      * the plan must be worked out again when the gateway failed in the first attempt.
      * <p>
      * If the payment does not exist yet, the order was cancelled before {@code order.payment-requested} was
-     * processed (they arrive by different queues): {@code PAYMENT_NOT_YET_REQUESTED} rolls back and the message
-     * is retried until the payment exists.
+     * processed (they arrive by different queues): the cancellation is recorded so that the payment is created
+     * already cancelled ({@link #registerRequest}).
      */
     @Override
-    @Transactional(timeout = 5)
+    @Transactional(timeout = 5, isolation = Isolation.SERIALIZABLE)
     public CancellationPlan registerOrderCancellation(UUID eventId, Long orderId) {
-        processedEvents.registerIfAbsent(eventId, EventTypes.ORDER_CANCELLED);
-        Payment payment = paymentRepository.findByOrderId(orderId)
-                .orElseThrow(() -> new ConflictException(PaymentErrorCode.PAYMENT_NOT_YET_REQUESTED, orderId));
+        if (!processedEvents.registerIfAbsent(eventId, EventTypes.ORDER_CANCELLED)) {
+            log.info("Event {} (order.cancelled) redelivered; working out its cancellation again", eventId);
+        }
+        Optional<Payment> found = paymentRepository.findByOrderId(orderId);
+        if (found.isEmpty()) {
+            cancelledOrders.register(orderId, Instant.now(clock));
+            log.info("Order {} cancelled before its payment was requested; it will be created cancelled", orderId);
+            return CancellationPlan.noPayment(orderId);
+        }
+        Payment payment = found.get();
         boolean wasPending = payment.getStatus() == PaymentStatus.PENDING;
         CancellationAction action = payment.cancelForOrder();
         Payment saved = paymentRepository.save(payment);
@@ -131,7 +165,7 @@ public class PaymentWriterImpl implements PaymentWriter {
         }
         log.info("Order {} cancelled; its payment {} is {} and the gateway must do {}", orderId, saved.getId(),
                 saved.getStatus(), action);
-        return new CancellationPlan(saved, action);
+        return CancellationPlan.of(saved, action);
     }
 
     @Override

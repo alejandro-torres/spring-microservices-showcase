@@ -4,6 +4,7 @@ import com.showcase.common.domain.exception.ResourceNotFoundException;
 import com.showcase.common.domain.filter.FilterCriterion;
 import com.showcase.common.domain.page.PageQuery;
 import com.showcase.common.domain.page.PageResult;
+import com.showcase.payment.application.client.GatewayPayment;
 import com.showcase.payment.application.client.PaymentGateway;
 import com.showcase.payment.application.service.PaymentService;
 import com.showcase.payment.application.service.PaymentWriter;
@@ -13,6 +14,8 @@ import com.showcase.payment.domain.repository.PaymentRepository;
 import io.micrometer.observation.annotation.Observed;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +24,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional(readOnly = true)
 @RequiredArgsConstructor
 public class PaymentServiceImpl implements PaymentService {
+
+    private static final Logger log = LoggerFactory.getLogger(PaymentServiceImpl.class);
 
     private final PaymentRepository paymentRepository;
     private final PaymentWriter paymentWriter;
@@ -56,7 +61,14 @@ public class PaymentServiceImpl implements PaymentService {
     public Payment confirm(Long orderId, String paymentMethodId) {
         Payment payment = findByOrderId(orderId);
         payment.checkConfirmable();
-        return paymentWriter.applyResult(payment.getId(),
-                gateway.confirm(payment.getProviderPaymentId(), paymentMethodId));
+        GatewayPayment result = gateway.confirm(payment.getProviderPaymentId(), paymentMethodId);
+        try {
+            return paymentWriter.applyResult(payment.getId(), result);
+        } catch (RuntimeException e) {
+            // The gateway has already answered (perhaps charged): the gap must be visible until it is reconciled.
+            log.error("Payment {} of order {}: the gateway answered {} for {} but it could not be stored",
+                    payment.getId(), orderId, result.status(), payment.getProviderPaymentId(), e);
+            throw e;
+        }
     }
 }
